@@ -9,16 +9,35 @@ ranks take the same (Turing) code paths while each card still runs kernels compi
 
 ## Results
 
-Qwen4-35B-A3B AutoRound INT4 (W4A16), DFlash2 K=7, FP8 KV, single request, temperature 0:
+Qwen4-35B-A3B AutoRound INT4 (W4A16), FP8 KV, 128K max context, single request, temperature 0.
+Prefill = best of 2 runs with a unique prefix (no prefix-cache hits). Decode = steady-state tok/s over a 512-token
+answer (first to last token), mean of 2 runs. KV pool = tokens vLLM reports at startup.
 
-| Setup | Decode | Prefill | KV pool | Max context |
+| Config (TP2: 2080 Ti + 3090) | Prefill 4K | 32K | 64K | 120K | Decode code | prose | math | KV pool |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| DFlash2 K=7, batch 2048 | 2,114 | 1,803 | 1,728 | 1,632 | 204 | 87 | 221 | 992K |
+| DFlash2 K=7, batch 4096 | 2,325 | 2,209 | 2,136 | 2,016 | 208 | 83 | 209 | 931K |
+| **DFlash2 K=7, batch 8192 (default)** | **2,327** | **2,255** | **2,181** | **2,061** | **213** | **91** | **218** | **822K** |
+| DFlash2 K=7, batch 16384 | 2,289 | 2,262 | 2,192 | 2,070 | 213 | 84 | 219 | 616K |
+| MTP n=3, batch 8192 | 2,312 | 2,094 | 1,987 | 1,849 | 121 | 82 | 120 | 1,026K |
+| No speculation, batch 8192 | 2,422 | 2,279 | 2,192 | 2,071 | 75 | 75 | 75 | 1,458K |
+
+| Single 2080 Ti, no speculation | Prefill ~9K | Decode | KV pool | Max context |
 | --- | ---: | ---: | ---: | ---: |
-| 2080 Ti + 3090, TP2, DFlash2 | **206 tok/s** | ~1.5-1.6k tok/s | 992K tokens | 128K (needle OK at 95K) |
-| 2080 Ti alone, no speculation | 88 tok/s | ~1.4k tok/s | 30K tokens | 22K |
+| batch 512 | ~1.4K | 88 | 30K | 22K |
 
-Decode = 512-token code answer. Prefill = 9K and 90K prompts. No P2P between the cards (NCCL shared-memory
-transport), so prefill is bound by the 2080 Ti plus PCIe all-reduce. The first boot takes ~15 minutes while
-FlashInfer JIT-compiles its sm75 kernels.
+Takeaways:
+
+- Prefill tops out around 2.3K tok/s (2.1K at 120K). There is no P2P between these cards, so every layer's
+  all-reduce goes through host shared memory, and the 2080 Ti sets the pace. Batches above 8192 don't help.
+- DFlash2 is the best drafter here: 213-218 tok/s on code/math. Prose is drafted poorly (84-91 tok/s).
+- Without speculation TP2 is slower than a single 2080 Ti (75 vs 88 tok/s): the split pays off through the drafter
+  and the KV capacity, not raw decode.
+- The first boot takes ~15 minutes while FlashInfer JIT-compiles its sm75 kernels. Later boots take ~4 minutes
+  (the cache persists in `.cache/`).
+
+Reproduce: `MODEL=... DRAFT=... bench/run-all.sh b-dflash-8192 b-mtp-8192 b-none-8192` (stops other containers
+using the image; results go to `bench/results-*.jsonl`).
 
 ## What changed vs. a plain sm75 build
 
@@ -59,7 +78,7 @@ PORT=8000 mixed/launch-tp2.sh /models/Qwen4-35B-A3B-W4A16-AutoRound /models/Qwen
 ## Known gaps
 
 - The `qwen4` reasoning parser rejects this tokenizer here, so the scripts run with `REASONING_PARSER=none`.
-- Prefill is ~3x slower than a 3090 alone. Larger `MAX_BATCHED_TOKENS` is untested.
+- Prefill (~2.3K tok/s) is well below a single 3090 (4-7K tok/s).
 - Only Qwen4-35B-A3B INT4 has been tested on the mixed pair. The other profiles are from the sm75 base and assume matched Turing cards.
 
 ## License
