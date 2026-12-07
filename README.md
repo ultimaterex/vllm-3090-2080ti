@@ -1,7 +1,7 @@
 # vLLM on an RTX 3090 + RTX 2080 Ti
 
 Run **Qwen4-35B-A3B** in vLLM with tensor parallelism across one RTX 3090 (sm86) and one RTX 2080 Ti 22 GB (sm75),
-with DFlash2 speculative decoding, FP8 KV cache and 128K context.
+with DFlash2 speculative decoding, FP8 KV cache and up to the model's native 1M context.
 
 Mixed-architecture tensor parallelism normally deadlocks: each rank picks different kernels and code paths by
 GPU generation, so the ranks issue different collectives and wait on each other forever. This repo makes both
@@ -35,6 +35,10 @@ Takeaways:
   and the KV capacity, not raw decode.
 - The first boot takes ~15 minutes while FlashInfer JIT-compiles its sm75 kernels. Later boots take ~4 minutes
   (the cache persists in `.cache/`).
+
+1M context: with `MAX_MODEL_LEN=1048576`, `GPU_UTIL=0.98` and batch 4096 the KV pool is 1.6M tokens; a 528K-token needle
+prompt is answered correctly (prefill averages ~1.5K tok/s at that length, about 6 minutes). Decode and short prefill are unchanged.
+Reasoning (`qwen4`) and tool-call parsing work (`mixed/launch-tp2.sh` enables both).
 
 Reproduce: `MODEL=... DRAFT=... bench/run-all.sh b-dflash-8192 b-mtp-8192 b-none-8192` (stops other containers
 using the image; results go to `bench/results-*.jsonl`).
@@ -77,7 +81,8 @@ PORT=8000 mixed/launch-tp2.sh /models/Qwen4-35B-A3B-W4A16-AutoRound /models/Qwen
 
 ## Known gaps
 
-- The `qwen4` reasoning parser rejects this tokenizer here, so the scripts run with `REASONING_PARSER=none`.
+- The checkpoint directory must be self-contained (no symlinks out of it). With symlinked tokenizer files the container
+  loads a fallback tokenizer and the `qwen4` reasoning parser fails with "failed to tokenize reasoning strings".
 - Prefill (~2.3K tok/s) is well below a single 3090 (4-7K tok/s).
 - Only Qwen4-35B-A3B INT4 has been tested on the mixed pair. The other profiles are from the sm75 base and assume matched Turing cards.
 

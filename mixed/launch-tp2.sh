@@ -12,4 +12,4 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 exec "$ROOT/launcher.sh" --model-dir "$MODEL" --speculative-model "$DRAFT" \
   --profile 3090-2080Ti/qwen4-35b-a3b-int4-dflash2-fp8kv-tp2-128k.env \
   --gpu-devices "${GPUS:-1,0}" --tp-size 2 --pp-size 1 --port "${PORT:-8000}" \
-  --start-timeout 1800 --set REASONING_PARSER=none "$@"
+  --start-timeout 1800 --set REASONING_PARSER=qwen4 --set ENABLE_AUTO_TOOL_CHOICE=1 --set TOOL_CALL_PARSER=qwen4 "$@"
