@@ -1,0 +1,290 @@
+#!/usr/bin/env bash
+# Shared by build.sh and the host-side launcher.
+VLLM_DOCKER_COMMAND=${VLLM_DOCKER_COMMAND:-docker}
+if [[ "${VLLM_RUNTIME_BACKEND:-docker}" != docker ]]; then
+  printf 'This branch uses Docker. Use the 0.2.x release line for native builds.\n' >&2
+  exit 1
+fi
+VLLM_DOCKER_IMAGE=${VLLM_DOCKER_IMAGE:-vllm-2080ti:${FORK_RELEASE}-vllm${DOCKER_VLLM_VERSION}}
+
+docker_runtime_options() {
+  local hf_dir hf_hub_dir var
+  hf_dir=${HF_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/huggingface}
+  hf_hub_dir=${HF_HUB_CACHE:-${HUGGINGFACE_HUB_CACHE:-$hf_dir/hub}}
+  mkdir -p -- "$hf_dir" "$hf_hub_dir" || return 1
+  DOCKER_RUNTIME_OPTIONS=(
+    --network host
+    --user "$(id -u):$(id -g)"
+    --workdir "$MANAGER_ROOT"
+    --env "HOME=/tmp"
+    --env "HF_HOME=$hf_dir"
+    --env "HF_HUB_CACHE=$hf_hub_dir"
+  )
+  docker_runtime_mount "$hf_dir" || return 1
+  if [[ "$hf_hub_dir" != "$hf_dir/"* && "$hf_hub_dir" != "$hf_dir" ]]; then
+    docker_runtime_mount "$hf_hub_dir" || return 1
+  fi
+  for var in HF_ENDPOINT HF_TOKEN HF_HUB_OFFLINE HF_HUB_DOWNLOAD_TIMEOUT \
+      HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy \
+      PYTHONHASHSEED PYTHONUNBUFFERED CUDA_DEVICE_ORDER; do
+    if [[ -v "$var" ]]; then
+      DOCKER_RUNTIME_OPTIONS+=(--env "$var")
+    fi
+  done
+  # Pass exported vLLM settings by name so credentials are not printed in argv.
+  while IFS= read -r var; do
+    case "$var" in
+      VLLM_USE_V2_MODEL_RUNNER|VLLM_SM75_SPEC_SYNC_MODE|VLLM_ALLOW_MAMBA_SPEC_FULL_CUDAGRAPH|VLLM_KV_CACHE_LAYOUT|VLLM_DOCKER_*|VLLM_RUNTIME_BACKEND) ;;
+      VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC|VLLM_USE_BREAKABLE_CUDAGRAPH)
+        DOCKER_RUNTIME_OPTIONS+=(--env "$var=${!var}") ;;
+      VLLM_*) DOCKER_RUNTIME_OPTIONS+=(--env "$var") ;;
+    esac
+  done < <(compgen -e)
+}
+
+docker_runtime_mount() {
+  local path=$1 mode=${2:-}
+  local source
+  [[ "$path" == /* ]] || path="$PWD/$path"
+  source=$(realpath -e -- "$path") || return 1
+  # Docker parses --mount as CSV, including paths with commas or quotes.
+  local option="\"type=bind\",\"source=${source//\"/\"\"}\",\"target=${path//\"/\"\"}\""
+  DOCKER_RUNTIME_OPTIONS+=(--mount "${option}${mode:+,$mode}")
+}
+
+docker_resolved_kv_cache_layout() {
+  local spec_method
+  if [[ -n "${VLLM_KV_CACHE_LAYOUT:-}" ]]; then
+    printf '%s\n' "$VLLM_KV_CACHE_LAYOUT"
+    return 0
+  fi
+
+  if [[ "${MODEL_FAMILY:-}" == qwen4_moe || -n "${FLASH_NEXT_ROUTE:-}" ]] &&
+     [[ "${KV_CACHE_DTYPE:-}" == fp8 &&
+        ( -z "${FLASH_NEXT_ROUTE:-}" || "${PP_SIZE:-1}" == 1 ) ]]; then
+    printf 'BLNHC\n'
+    return 0
+  fi
+
+  spec_method=$(effective_speculative_method)
+  if [[ "${MODEL_FAMILY:-}" == inkling2 && "${KV_CACHE_DTYPE:-}" == fp8 ]]; then
+    case "$spec_method" in
+      dflash|none)
+        printf 'LBNHC\n'
+        return 0
+        ;;
+    esac
+  fi
+
+  if is_docker_tp4_t10_qwen_profile &&
+     [[ "${KV_CACHE_DTYPE:-}" != turboquant_* || "$spec_method" != dflash ]]; then
+    # FlashInfer can split layer-contiguous hybrid KV pages.
+    printf 'LBNHC\n'
+    return 0
+  fi
+
+  if [[ "$spec_method" == dflash ]]; then
+    if [[ "${MODEL_FAMILY:-}" == qwen35 && "${TP_SIZE:-1}" == 2 &&
+          "${PP_SIZE:-1}" == 1 && "${KV_CACHE_DTYPE:-}" == fp8* ]] &&
+       is_dflash2_draft "$(effective_speculative_model)"; then
+      # FlashInfer can split the hybrid KV pages when layers are contiguous.
+      printf 'LBNHC\n'
+    else
+      printf 'BLHNC\n'
+    fi
+  fi
+}
+
+docker_server_options() {
+  local draft file cache_dir gpu_uuids gpu uuid layout
+  local -a indices=() uuids=()
+  docker_runtime_options || return 1
+  if [[ -n "${FLASH_NEXT_ROUTE:-}" ]]; then
+    local compact_kv=1 expandable_segments=True
+    if (( ${PP_SIZE:-1} > 1 )); then
+      compact_kv=0
+      # CUDA graph buffers must be exportable through the custom AR legacy
+      # CUDA IPC API. Expandable segments use VMM allocations.
+      expandable_segments=False
+    fi
+    if [[ "$(current_prefix_cache_label)" == enabled ]] ||
+       [[ "$FLASH_NEXT_ROUTE" == gguf && ! "${GGUF_QSA_CPU_GIB:-0}" =~ ^0+([.]0+)?$ ]]; then
+      compact_kv=0
+    fi
+    DOCKER_RUNTIME_OPTIONS+=(
+      --env VLLM_USE_V2_MODEL_RUNNER=1
+      --env VLLM_USE_FLASHINFER_SAMPLER=0
+      --env VLLM_WORKER_MULTIPROC_METHOD=spawn
+      --env VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=32
+      --env "VLLM_QWEN_AUDIT_COMPACT_KV=$compact_kv"
+      --env "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:$expandable_segments"
+      --env "VLLM_ENGINE_READY_TIMEOUT_S=${VLLM_ENGINE_READY_TIMEOUT_S:-${START_TIMEOUT:-900}}"
+    )
+    if [[ "${NCCL_P2P_DISABLE:-0}" != 1 &&
+          "${CUSTOM_ALL_REDUCE_MODE:-}" != off &&
+          "${DISABLE_CUSTOM_ALL_REDUCE:-0}" != 1 &&
+          ! -v VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC ]]; then
+      DOCKER_RUNTIME_OPTIONS+=(--env VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1)
+    fi
+    if [[ "$FLASH_NEXT_ROUTE" == gguf ]]; then
+      DOCKER_RUNTIME_OPTIONS+=(--env VLLM_QWEN_AUDIT_COMPACT_Q2=1
+        --env VLLM_QWEN_AUDIT_GROUPED_PREFILL=1
+        --env VLLM_QWEN_AUDIT_GGUF_FP16_PREFILL=1
+        --env VLLM_QWEN_AUDIT_PLE_ROW_CACHE=1)
+      docker_runtime_mount "$(dirname -- "$GGUF_FILE")" readonly || return 1
+      if [[ "$(dirname -- "$GGUF_MM_PROJ")" != "$(dirname -- "$GGUF_FILE")" ]]; then
+        docker_runtime_mount "$GGUF_MM_PROJ" readonly || return 1
+      fi
+    fi
+  fi
+  if [[ "${MODEL_FAMILY:-}" == qwen4_moe && "$TP_SIZE" == 2 &&
+        ! -v VLLM_SPARSE_INDEXER_MAX_LOGITS_MB ]]; then
+    # Keep QSA's long-prefill scratch within the headroom of a 16 GiB GPU.
+    DOCKER_RUNTIME_OPTIONS+=(--env VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=32)
+  fi
+  if [[ "${MODEL_FAMILY:-}" == deepseek_v41 ]]; then
+    local shard_dir index shard resolved
+    shard_dir=$(dirname -- "$GGUF_FILE")
+    docker_runtime_mount "$shard_dir" readonly || return 1
+    for index in 00001 00002 00003 00004 00005 00006; do
+      shard=${GGUF_FILE%-00001-of-00006.gguf}-$index-of-00006.gguf
+      resolved=$(realpath -e -- "$shard") || return 1
+      if [[ "$resolved" != "$shard_dir/"* ]]; then
+        docker_runtime_mount "$resolved" readonly || return 1
+      fi
+    done
+    DOCKER_RUNTIME_OPTIONS+=(--env OMP_NUM_THREADS=1 --env OPENBLAS_NUM_THREADS=1
+      --env VLLM_USE_FLASHINFER_SAMPLER=0)
+    if [[ ! -v NCCL_P2P_LEVEL && "${NCCL_P2P_DISABLE:-0}" != 1 ]]; then
+      DOCKER_RUNTIME_OPTIONS+=(--env NCCL_P2P_LEVEL=PHB)
+    fi
+  fi
+  layout=$(docker_resolved_kv_cache_layout)
+  if [[ -n "$layout" ]]; then
+    DOCKER_RUNTIME_OPTIONS+=(--env "VLLM_KV_CACHE_LAYOUT=$layout")
+  fi
+  if [[ ! -v VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC &&
+        "${NCCL_P2P_DISABLE:-0}" != 1 &&
+        "${CUSTOM_ALL_REDUCE_MODE:-}" != off &&
+        "${DISABLE_CUSTOM_ALL_REDUCE:-0}" != 1 ]] &&
+     is_docker_tp4_t10_qwen_profile && ! docker_t10_220k_prefix_cache &&
+     recommend_gpu_rank_order "$GPU_DEVICES" "$TP_SIZE" "${PP_SIZE:-1}" >/dev/null 2>&1; then
+    DOCKER_RUNTIME_OPTIONS+=(--env VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1)
+  fi
+  IFS=, read -r -a indices <<<"$GPU_DEVICES"
+  for gpu in "${indices[@]}"; do
+    uuid=$(nvidia-smi --query-gpu=uuid --format=csv,noheader --id "$gpu") || return 1
+    [[ "$uuid" == GPU-* ]] || return 1
+    uuids+=("$uuid")
+  done
+  gpu_uuids=$(IFS=,; printf '%s' "${uuids[*]}")
+  DOCKER_RUNTIME_OPTIONS+=(
+    --ipc=host --init
+    --gpus "\"device=$gpu_uuids\""
+    --env "CUDA_VISIBLE_DEVICES=$gpu_uuids"
+    --env "HF_ENDPOINT=${HF_ACTIVE_ENDPOINT:-${HF_ENDPOINT:-$HF_OFFICIAL_ENDPOINT}}"
+  )
+  cache_dir="$RUNTIME_ROOT/.cache/vllm-docker-cu130-$DOCKER_VLLM_VERSION"
+  mkdir -p -- "$cache_dir" || return 1
+  docker_runtime_mount "$cache_dir" || return 1
+  DOCKER_RUNTIME_OPTIONS+=(--env "XDG_CACHE_HOME=$cache_dir"
+    --env "VLLM_CACHE_ROOT=$cache_dir/vllm"
+    --env "FLASHINFER_WORKSPACE_BASE=$cache_dir"
+    --env "TORCHINDUCTOR_CACHE_DIR=$cache_dir/torchinductor"
+    --env "TRITON_CACHE_DIR=$cache_dir/triton")
+  local nccl_var
+  for nccl_var in NCCL_P2P_DISABLE NCCL_P2P_LEVEL NCCL_DEBUG NCCL_DEBUG_SUBSYS PYTORCH_ALLOC_CONF PYTORCH_CUDA_ALLOC_CONF; do
+    if [[ -v "$nccl_var" ]]; then
+      DOCKER_RUNTIME_OPTIONS+=(--env "$nccl_var=${!nccl_var}")
+    fi
+  done
+
+  docker_runtime_mount "$MODEL_DIR" readonly || return 1
+  draft=$(effective_speculative_model)
+  if [[ -n "$draft" && -d "$draft" && "$draft" != "$MODEL_DIR" ]]; then
+    docker_runtime_mount "$draft" readonly || return 1
+    if [[ "${MODEL_FAMILY:-}" == deepseek_v41 && "$(effective_speculative_method)" == dspark ]]; then
+      local draft_root resolved_draft_file
+      draft_root=$(realpath -e -- "$draft") || return 1
+      for file in config.json dspark.json dspark.bin; do
+        resolved_draft_file=$(realpath -e -- "$draft/$file") || return 1
+        if [[ "$resolved_draft_file" != "$draft_root/"* ]]; then
+          docker_runtime_mount "$resolved_draft_file" readonly || return 1
+        fi
+      done
+    fi
+  fi
+  for file in "${CHAT_TEMPLATE_FILE:-}" "${TOOL_PARSER_PLUGIN:-}" "${GENERATION_CONFIG:-}"; do
+    if [[ -n "$file" && -e "$file" ]]; then
+      docker_runtime_mount "$file" readonly || return 1
+    fi
+  done
+  if [[ -n "${KV_DISK_CACHE_DIR:-}" ]]; then
+    docker_runtime_mount "$KV_DISK_CACHE_DIR" || return 1
+  fi
+}
+
+docker_check_gpu_peers() {
+  local tp=${TP_SIZE:-1} pp=${PP_SIZE:-1} log_file=$1
+  ((tp * pp > 1)) || return 0
+
+  if [[ "${NCCL_P2P_DISABLE:-0}" != 1 ]]; then
+    echo "Checking GPU peer access for TP${tp} x PP${pp}..."
+    if timeout 180 "$VLLM_DOCKER_COMMAND" run --rm -i "${DOCKER_RUNTIME_OPTIONS[@]}" \
+        --entrypoint python3 "$VLLM_DOCKER_IMAGE" - "$tp" "$pp" >>"$log_file" 2>&1 <<'PY'
+import itertools
+import sys
+
+import torch
+from vllm.distributed.device_communicators.all_reduce_utils import gpu_p2p_access_check
+
+tp, pp = map(int, sys.argv[1:])
+if torch.cuda.device_count() != tp * pp:
+    raise RuntimeError("CUDA device count does not match the TP/PP layout")
+
+pairs = []
+for stage in range(pp):
+    first = stage * tp
+    pairs.extend(itertools.permutations(range(first, first + tp), 2))
+    if stage + 1 < pp:
+        for rank in range(first, first + tp):
+            pairs.extend(((rank, rank + tp), (rank + tp, rank)))
+
+# Reject unsupported links before vLLM fills its CUDA IPC cache for all GPUs.
+for check in (torch.cuda.can_device_access_peer, gpu_p2p_access_check):
+    failed = [(src, dst) for src, dst in pairs if not check(src, dst)]
+    if failed:
+        print(f"{check.__name__}: unavailable GPU pairs {failed}", flush=True)
+        sys.exit(1)
+print("GPU peer access verified for all TP and adjacent PP pairs.", flush=True)
+PY
+    then
+      return 0
+    fi
+    echo "GPU peer access unavailable or unverified. Using NCCL shared-memory transport." | tee -a "$log_file"
+  fi
+  # NCCL transport settings apply to the whole container. Disable the IPC
+  # collectives as well when any required TP or PP link fails verification.
+  DOCKER_RUNTIME_OPTIONS+=(--env NCCL_P2P_DISABLE=1
+    --env NCCL_SHM_DISABLE=0
+    --env VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=0
+    --env VLLM_ALLREDUCE_USE_FLASHINFER=0
+    --env VLLM_ALLREDUCE_USE_SYMM_MEM=0
+    --env VLLM_USE_NCCL_SYMM_MEM=0)
+  if [[ " ${VLLM_ARGS[*]} " != *" --disable-custom-all-reduce "* ]]; then
+    VLLM_ARGS+=(--disable-custom-all-reduce)
+  fi
+}
+
+docker_stop_service() {
+  local pid_file=$1 container
+  container=$(<"${pid_file}.container")
+  [[ "$container" =~ ^[0-9a-f]{64}$ ]] || return 1
+  if "$VLLM_DOCKER_COMMAND" container inspect "$container" >/dev/null 2>&1; then
+    "$VLLM_DOCKER_COMMAND" stop --time 10 "$container" >/dev/null 2>&1 || true
+    "$VLLM_DOCKER_COMMAND" rm --force "$container" >/dev/null || return 1
+  else
+    "$VLLM_DOCKER_COMMAND" info >/dev/null 2>&1 || return 1
+  fi
+  rm -f -- "$pid_file" "${pid_file}.container"
+}

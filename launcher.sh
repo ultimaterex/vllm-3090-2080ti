@@ -1,0 +1,6864 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+if [[ "$(basename "$SCRIPT_DIR")" == "launcher" && -d "$SCRIPT_DIR/../profiles" ]]; then
+  MANAGER_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd)
+else
+  MANAGER_ROOT="$SCRIPT_DIR"
+fi
+PROJECT_ROOT="$MANAGER_ROOT"
+PROJECT_RELEASE_FILE=${PROJECT_RELEASE_FILE:-"$MANAGER_ROOT/PROJECT_RELEASE.env"}
+# shellcheck source=/dev/null
+source "$PROJECT_RELEASE_FILE"
+# shellcheck source=tools/docker_runtime.sh
+source "$MANAGER_ROOT/tools/docker_runtime.sh"
+RUNTIME_ROOT=${RUNTIME_ROOT:-"$MANAGER_ROOT"}
+PROFILE_DIR=${PROFILE_DIR:-"$MANAGER_ROOT/profiles"}
+TEMPLATE_DIR=${TEMPLATE_DIR:-"$PROFILE_DIR/templates"}
+LOG_DIR=${LOG_DIR:-"$MANAGER_ROOT/run-logs"}
+STATE_FILE=${STATE_FILE:-"$LOG_DIR/start-manager.state"}
+MODEL_HISTORY_LIMIT=10
+STAMP=$(date +%Y%m%d-%H%M%S)
+VERSION=${VERSION:-$FORK_RELEASE}
+MTP_K=${MTP_K:-0}
+MENU_DIGIT_TIMEOUT=${LAUNCHER_MENU_DIGIT_TIMEOUT:-0.8}
+HF_OFFICIAL_ENDPOINT=${HF_OFFICIAL_ENDPOINT:-https://huggingface.co}
+HF_MIRROR_ENDPOINT=${HF_MIRROR_ENDPOINT:-https://hf-mirror.com}
+HF_ROUTE_PROBE_MODEL=${HF_ROUTE_PROBE_MODEL:-openai-community/gpt2}
+HF_PREFLIGHT_SAMPLE_TIMEOUT_SECONDS=${HF_PREFLIGHT_SAMPLE_TIMEOUT_SECONDS:-${BUILD_PREFLIGHT_SAMPLE_TIMEOUT_SECONDS:-5}}
+HF_ACTIVE_ENDPOINT=${HF_ACTIVE_ENDPOINT:-}
+HF_ROUTE_MODE_ACTIVE=${HF_ROUTE_MODE_ACTIVE:-}
+
+banner() {
+  cat <<EOF
+============================================================
+ $PROJECT_NAME v$VERSION
+ Service manager
+ Runtime: $DOCKER_RUNTIME_IDENTITY
+ Author: $PROJECT_AUTHOR
+============================================================
+EOF
+}
+
+pid_is_running() {
+  local pid=${1:-}
+  [[ -n "$pid" && -d "/proc/$pid" ]]
+}
+
+pid_file_service_name() {
+  local pid_file=$1
+  local name
+  name=$(basename "$pid_file" .pid)
+  name=${name#vllm-}
+  printf '%s\n' "$name"
+}
+
+current_service_info() {
+  local pid_file pid name
+
+  if [[ -n "${LAST_PID_FILE:-}" && -f "${LAST_PID_FILE:-}" ]]; then
+    pid=$(cat "$LAST_PID_FILE" 2>/dev/null || true)
+    if pid_is_running "$pid"; then
+      name=$(pid_file_service_name "$LAST_PID_FILE")
+      printf '%s\t%s\t%s\n' "$LAST_PID_FILE" "$pid" "$name"
+      return 0
+    fi
+  fi
+
+  [[ -d "$LOG_DIR" ]] || return 1
+  while IFS= read -r pid_file; do
+    [[ -n "$pid_file" ]] || continue
+    pid=$(cat "$pid_file" 2>/dev/null || true)
+    if pid_is_running "$pid"; then
+      name=$(pid_file_service_name "$pid_file")
+      printf '%s\t%s\t%s\n' "$pid_file" "$pid" "$name"
+      return 0
+    fi
+  done < <(find "$LOG_DIR" -maxdepth 1 -type f -name '*.pid' -print 2>/dev/null | sort)
+  return 1
+}
+
+pid_arg_value() {
+  local pid=$1
+  local flag=$2
+  local part want_next=0
+
+  [[ -r "/proc/$pid/cmdline" ]] || return 1
+  while IFS= read -r -d '' part; do
+    if (( want_next )); then
+      printf '%s\n' "$part"
+      return 0
+    fi
+    if [[ "$part" == "$flag" ]]; then
+      want_next=1
+    fi
+  done <"/proc/$pid/cmdline"
+  return 1
+}
+
+pid_has_arg() {
+  local pid=$1
+  local flag=$2
+  local part
+
+  [[ -r "/proc/$pid/cmdline" ]] || return 1
+  while IFS= read -r -d '' part; do
+    [[ "$part" == "$flag" ]] && return 0
+  done <"/proc/$pid/cmdline"
+  return 1
+}
+
+pid_prefix_cache_label() {
+  local pid=$1
+  if pid_has_arg "$pid" --no-enable-prefix-caching; then
+    printf 'disabled\n'
+  elif pid_has_arg "$pid" --enable-prefix-caching; then
+    printf 'enabled\n'
+  else
+    printf 'auto\n'
+  fi
+}
+
+pid_prompt_details_label() {
+  local pid=$1
+  if pid_has_arg "$pid" --enable-prompt-tokens-details; then
+    printf 'enabled\n'
+  else
+    printf 'disabled\n'
+  fi
+}
+
+service_api_root() {
+  local pid_file=$1
+  local pid=$2
+  local api port
+
+  if [[ -n "${LAST_API_LOCAL:-}" && "$pid_file" == "${LAST_PID_FILE:-}" ]]; then
+    api=${LAST_API_LOCAL%/}
+    printf '%s\n' "${api%/v1}"
+    return 0
+  fi
+
+  port=$(pid_arg_value "$pid" --port 2>/dev/null || true)
+  port=${port:-${PORT:-8000}}
+  printf 'http://127.0.0.1:%s\n' "$port"
+}
+
+service_log_file() {
+  local pid_file=$1
+  local name=$2
+  local log_file
+
+  if [[ -n "${LAST_LOG_FILE:-}" && -f "${LAST_LOG_FILE:-}" && "$pid_file" == "${LAST_PID_FILE:-}" ]]; then
+    printf '%s\n' "$LAST_LOG_FILE"
+    return 0
+  fi
+
+  log_file=$(
+    find "$LOG_DIR" -maxdepth 1 -type f -name "vllm-${name}-*.log" -printf '%T@ %p\n' 2>/dev/null |
+      sort -nr |
+      awk 'NR == 1 { $1=""; sub(/^ /, ""); print }'
+  )
+  [[ -n "$log_file" ]] || return 1
+  printf '%s\n' "$log_file"
+}
+
+kv_cache_total_tokens_from_log() {
+  local log_file=$1
+  local total
+
+  [[ -f "$log_file" ]] || return 1
+  total=$(sed -n 's/.*GPU KV cache size:[[:space:]]*\([0-9,]\+\) tokens.*/\1/p' "$log_file" | tail -n 1)
+  total=${total//,/}
+  [[ "$total" =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$total"
+}
+
+validate_configured_kv_concurrency() {
+  local log_file=$1
+  local max_num_seqs=${MAX_NUM_SEQS:-1}
+  local max_model_len=${MAX_MODEL_LEN:-0}
+  local total required
+
+  if [[ ! "$max_num_seqs" =~ ^[1-9][0-9]*$ ]] || (( max_num_seqs <= 1 )); then
+    return 0
+  fi
+  if [[ ! "$max_model_len" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: cannot validate KV concurrency: invalid MAX_MODEL_LEN=$max_model_len" >&2
+    return 1
+  fi
+  total=$(kv_cache_total_tokens_from_log "$log_file" 2>/dev/null || true)
+  if [[ ! "$total" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: cannot validate KV concurrency: GPU KV token capacity is missing from the startup log." >&2
+    return 1
+  fi
+
+  required=$((max_num_seqs * max_model_len))
+  if (( total < required )); then
+    echo "ERROR: configured concurrency cannot be admitted by the allocated GPU KV cache." >&2
+    echo "  GPU KV tokens: $total" >&2
+    echo "  Required:      $max_num_seqs x $max_model_len = $required" >&2
+    echo "  Reduce MAX_MODEL_LEN or MAX_NUM_SEQS, or increase available KV capacity." >&2
+    return 1
+  fi
+
+  echo "KV concurrency check: OK ($total tokens >= $max_num_seqs x $max_model_len = $required)"
+}
+
+kv_cache_usage_ratio_from_metrics() {
+  local api_root=$1
+  local metrics ratio
+
+  metrics=$(curl -fsS --max-time 2 "${api_root%/}/metrics" 2>/dev/null || true)
+  [[ -n "$metrics" ]] || return 1
+  ratio=$(
+    awk '
+      /^#/ { next }
+      $1 ~ /^vllm:kv_cache_usage_perc(\{|$)/ { print $NF; exit }
+      $1 ~ /^vllm:gpu_cache_usage_perc(\{|$)/ { print $NF; exit }
+    ' <<<"$metrics"
+  )
+  [[ "$ratio" =~ ^[0-9]+([.][0-9]+)?$ ]] || return 1
+  printf '%s\n' "$ratio"
+}
+
+render_kv_cache_status() {
+  local pid_file=$1
+  local pid=$2
+  local name=$3
+  local label_width=${4:-8}
+  local api_root log_file total ratio used pct
+
+  api_root=$(service_api_root "$pid_file" "$pid")
+  log_file=$(service_log_file "$pid_file" "$name" 2>/dev/null || true)
+  if [[ -n "$log_file" ]]; then
+    total=$(kv_cache_total_tokens_from_log "$log_file" 2>/dev/null || true)
+  fi
+  ratio=$(kv_cache_usage_ratio_from_metrics "$api_root" 2>/dev/null || true)
+
+  if [[ -n "$total" && -n "$ratio" ]]; then
+    read -r used pct < <(
+      awk -v total="$total" -v ratio="$ratio" 'BEGIN {
+        r = ratio + 0
+        if (r > 1) {
+          r = r / 100
+        }
+        printf "%.0f %.1f\n", total * r, r * 100
+      }'
+    )
+    printf '  %-*s %s used | %s total tokens (%s%%)\n' "$label_width" "Cache:" "$used" "$total" "$pct"
+  elif [[ -n "$total" ]]; then
+    printf '  %-*s %s total tokens\n' "$label_width" "Cache:" "$total"
+  elif [[ -n "$ratio" ]]; then
+    pct=$(awk -v ratio="$ratio" 'BEGIN { r = ratio + 0; if (r <= 1) r *= 100; printf "%.1f", r }')
+    printf '  %-*s %s%% used\n' "$label_width" "Cache:" "$pct"
+  fi
+}
+
+service_has_live_kv_cache_usage() {
+  local info pid_file pid name api_root ratio
+
+  info=$(current_service_info) || return 1
+  IFS=$'\t' read -r pid_file pid name <<< "$info"
+  api_root=$(service_api_root "$pid_file" "$pid")
+  ratio=$(kv_cache_usage_ratio_from_metrics "$api_root" 2>/dev/null || true)
+  [[ -n "$ratio" ]]
+}
+
+render_service_status() {
+  local info pid_file pid name api
+
+  echo "Service status"
+  if info=$(current_service_info); then
+    IFS=$'\t' read -r pid_file pid name <<< "$info"
+    api=${LAST_API_LAN:-${LAST_API_LOCAL:-http://127.0.0.1:${PORT:-8000}/v1}}
+    printf '  Status:  RUNNING\n'
+    printf '  Model:   %s\n' "${SERVED_NAME:-$name}"
+    printf '  API:     %s\n' "$api"
+    printf '  PID:     %s\n' "$pid"
+    printf '  Prefix:  %s\n' "$(pid_prefix_cache_label "$pid")"
+    printf '  Prompt details: %s\n' "$(pid_prompt_details_label "$pid")"
+    render_kv_cache_status "$pid_file" "$pid" "$name" 8
+  else
+    printf '  Status:  STOPPED\n'
+  fi
+  echo
+}
+
+die() {
+  echo "ERROR: $*" >&2
+  exit 1
+}
+
+is_tty() {
+  [[ -t 0 && -t 1 ]] || { : </dev/tty >/dev/tty; } 2>/dev/null
+}
+
+terminal_supports_in_place_update() {
+  [[ "${TERM:-dumb}" != dumb ]] || return 1
+  { : </dev/tty >/dev/tty; } 2>/dev/null
+}
+
+pause_enter() {
+  is_tty || return 0
+  read -r -p "Press Enter to continue..." _
+}
+
+normalize_bool() {
+  case "${1,,}" in
+    1|yes|y|true|on) echo 1 ;;
+    *) echo 0 ;;
+  esac
+}
+
+read_profile_value() {
+  local file=$1
+  local key=$2
+  awk -F= -v key="$key" '
+    $1 == key {
+      value = substr($0, index($0, "=") + 1)
+      gsub(/^[ \t]+|[ \t]+$/, "", value)
+      gsub(/^'\''|'\''$/, "", value)
+      gsub(/^"|"$/, "", value)
+      print value
+      exit
+    }
+  ' "$file"
+}
+
+json_config_field() {
+  local payload=$1
+  local field=$2
+
+  python3 - "$field" "$payload" <<'PY'
+import json
+import sys
+
+field = sys.argv[1]
+payload = sys.argv[2]
+
+try:
+    data = json.loads(payload)
+except json.JSONDecodeError as exc:
+    print(f"invalid speculative JSON: {exc}", file=sys.stderr)
+    raise SystemExit(2)
+
+value = data.get(field)
+if value is None:
+    raise SystemExit(0)
+if isinstance(value, bool):
+    print("1" if value else "0")
+else:
+    print(value)
+PY
+}
+
+normalize_speculative_method_value() {
+  case "${1,,}" in
+    "") ;;
+    none|off|disabled) echo none ;;
+    mtp) echo mtp ;;
+    dflash|dflash2) echo dflash ;;
+    *)
+      printf '%s\n' "${1,,}"
+      ;;
+  esac
+}
+
+infer_speculative_method_from_model_ref() {
+  local ref=${1:-}
+  ref=${ref,,}
+  case "$ref" in
+    *dflash*)
+      printf 'dflash\n'
+      ;;
+  esac
+}
+
+effective_speculative_model() {
+  local model
+
+  if [[ -n "${SPECULATIVE_CONFIG:-}" ]]; then
+    model=$(json_config_field "$SPECULATIVE_CONFIG" model 2>/dev/null || true)
+    if [[ -n "$model" ]]; then
+      printf '%s\n' "$model"
+      return 0
+    fi
+    return 0
+  fi
+
+  model=${SPECULATIVE_MODEL:-}
+  if [[ -n "$model" ]]; then
+    printf '%s\n' "$model"
+    return 0
+  fi
+}
+
+is_dflash2_draft() {
+  local draft=$1
+  if [[ -r "$draft/config.json" && -n "$draft" ]]; then
+    python3 - "$draft/config.json" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as stream:
+        config = json.load(stream)
+except (OSError, ValueError):
+    raise SystemExit(1)
+
+architectures = config.get("architectures") if isinstance(config, dict) else None
+raise SystemExit(not (isinstance(architectures, list) and "DFlash2DraftModel" in architectures))
+PY
+  else
+    [[ "${draft,,}" == *dflash2* ]]
+  fi
+}
+
+effective_speculative_method() {
+  local method model_ref
+
+  if [[ -n "${SPECULATIVE_CONFIG:-}" ]]; then
+    method=$(json_config_field "$SPECULATIVE_CONFIG" method 2>/dev/null || true)
+    method=$(normalize_speculative_method_value "$method")
+    if [[ -n "$method" ]]; then
+      printf '%s\n' "$method"
+      return 0
+    fi
+
+    model_ref=$(json_config_field "$SPECULATIVE_CONFIG" model 2>/dev/null || true)
+    if [[ -n "$model_ref" ]]; then
+      method=$(infer_speculative_method_from_model_ref "$model_ref")
+      if [[ -n "$method" ]]; then
+        printf '%s\n' "$method"
+        return 0
+      fi
+    fi
+    return 0
+  fi
+
+  method=$(normalize_speculative_method_value "${SPECULATIVE_METHOD:-}")
+  if [[ -n "$method" ]]; then
+    printf '%s\n' "$method"
+    return 0
+  fi
+
+  if [[ "${MTP_K:-0}" =~ ^[0-9]+$ ]] && (( MTP_K > 0 )); then
+    printf 'mtp\n'
+  fi
+}
+
+effective_speculative_tokens() {
+  local method tokens
+
+  method=$(effective_speculative_method)
+  if [[ "$method" == "none" ]]; then
+    printf '0\n'
+    return 0
+  fi
+
+  if [[ -n "${SPECULATIVE_CONFIG:-}" ]]; then
+    tokens=$(json_config_field "$SPECULATIVE_CONFIG" num_speculative_tokens 2>/dev/null || true)
+    if [[ "$tokens" =~ ^[0-9]+$ ]] && (( tokens > 0 )); then
+      printf '%s\n' "$tokens"
+      return 0
+    fi
+    printf '0\n'
+    return 0
+  fi
+
+  tokens=${SPECULATIVE_TOKENS:-}
+  if [[ "$tokens" =~ ^[0-9]+$ ]] && (( tokens > 0 )); then
+    printf '%s\n' "$tokens"
+    return 0
+  fi
+
+  tokens=${MTP_K:-0}
+  if [[ "$tokens" =~ ^[0-9]+$ ]] && (( tokens > 0 )); then
+    printf '%s\n' "$tokens"
+    return 0
+  fi
+
+  case "$method" in
+    dflash|dspark) printf '7\n' ;;
+    mtp) printf '3\n' ;;
+    *) printf '0\n' ;;
+  esac
+}
+
+current_cudagraph_capture_label() {
+  if [[ "${ENFORCE_EAGER:-0}" == 1 ]]; then
+    printf 'disabled\n'
+  elif [[ -n "${COMPILATION_CONFIG_JSON:-}" ]]; then
+    printf 'custom\n'
+  elif [[ "${MODEL_FAMILY:-}" == deepseek_v41 ]]; then
+    local query_len=$(($(effective_speculative_tokens) + 1))
+    printf 'PIECEWISE (%s tokens per request, up to %s requests)\n' "$query_len" "$MAX_NUM_SEQS"
+  elif [[ "${MODEL_FAMILY:-}" == qwen4_moe && "$MODE" == fast ]]; then
+    printf 'FULL_DECODE_ONLY (up to %s requests)\n' "$MAX_NUM_SEQS"
+  elif [[ -n "${FLASH_NEXT_ROUTE:-}" && "$MODE" == fast ]]; then
+    printf '%s requests (1–%s)\n' "$MAX_NUM_SEQS" "$MAX_NUM_SEQS"
+  else
+    printf 'upstream defaults\n'
+  fi
+}
+
+docker_default_cudagraph_mode() {
+  local tokens=${1:-$(effective_speculative_tokens)}
+  local method=${2:-$(effective_speculative_method)}
+
+  if [[ "$MODE" == fast && ( -n "${FLASH_NEXT_ROUTE:-}" || "${MODEL_FAMILY:-}" == qwen4_moe ) ]]; then
+    printf 'FULL_DECODE_ONLY'
+  elif [[ "$MODE" == normal ]]; then
+    if [[ "$tokens" -gt 0 || -n "${SPECULATIVE_CONFIG:-}" ]]; then
+      printf 'PIECEWISE'
+    fi
+  elif [[ "$MODE" != safe ]]; then
+    # FULL replay on this route can corrupt generation after an image prompt.
+    if [[ "${MODEL_FAMILY:-}" == qwen35 && "${TP_SIZE:-}" == 2 &&
+          "${MESSAGE_TYPE:-}" == text+image && "${KV_CACHE_DTYPE:-}" == turboquant_* &&
+          "$method" == mtp ]]; then
+      printf 'PIECEWISE'
+    elif [[ "$method" == dflash && "${MODEL_VARIANT:-}" == fp8 &&
+            ( "${KV_CACHE_DTYPE:-}" == fp8 || "${MESSAGE_TYPE:-}" == text+image ) ]] &&
+         is_docker_tp4_t10_qwen_profile; then
+      # Reserve KV space for the 2x220K and 240K routes and capture decode.
+      printf 'FULL_DECODE_ONLY'
+    fi
+  fi
+}
+
+spec_graph_policy_label() {
+  local graph_mode
+  if [[ -n "${COMPILATION_CONFIG_JSON:-}" ]]; then
+    printf 'custom'
+  elif [[ "$MODE" == safe ]]; then
+    printf 'eager'
+  else
+    graph_mode=$(docker_default_cudagraph_mode)
+    printf '%s' "${graph_mode:-upstream defaults}"
+  fi
+}
+
+default_speculative_attention_backend() {
+  local method
+  method=$(effective_speculative_method)
+  [[ "$method" == "dflash" ]] || return 0
+  printf 'TRITON_ATTN\n'
+}
+
+effective_speculative_attention_backend() {
+  local backend
+
+  if [[ -n "${SPECULATIVE_CONFIG:-}" ]]; then
+    backend=$(json_config_field "$SPECULATIVE_CONFIG" attention_backend 2>/dev/null || true)
+    if [[ -n "$backend" ]]; then
+      printf '%s\n' "$backend"
+      return 0
+    fi
+    default_speculative_attention_backend
+    return 0
+  fi
+
+  backend=${SPECULATIVE_ATTENTION_BACKEND:-}
+  if [[ -n "$backend" ]]; then
+    printf '%s\n' "$backend"
+    return 0
+  fi
+
+  default_speculative_attention_backend
+}
+
+effective_speculative_use_local_argmax_reduction() {
+  local value
+
+  if [[ -n "${SPECULATIVE_CONFIG:-}" ]]; then
+    value=$(json_config_field "$SPECULATIVE_CONFIG" use_local_argmax_reduction 2>/dev/null || true)
+    case "${value,,}" in
+      1|true|yes|on)
+        printf '1\n'
+        ;;
+      *)
+        printf '0\n'
+        ;;
+    esac
+    return 0
+  fi
+
+  value=${SPECULATIVE_USE_LOCAL_ARGMAX_REDUCTION:-0}
+  case "${value,,}" in
+    1|true|yes|on)
+      printf '1\n'
+      ;;
+    *)
+      printf '0\n'
+      ;;
+  esac
+}
+
+effective_speculative_draft_sample_method() {
+  local value
+
+  if [[ -n "${SPECULATIVE_CONFIG:-}" ]]; then
+    value=$(json_config_field "$SPECULATIVE_CONFIG" draft_sample_method 2>/dev/null || true)
+  else
+    value=${SPECULATIVE_DRAFT_SAMPLE_METHOD:-}
+    if [[ -z "$value" && "${SPECULATIVE_METHOD:-}" == dspark ]]; then
+      value=probabilistic
+    fi
+  fi
+  case "${value,,}" in
+    greedy|probabilistic)
+      printf '%s\n' "${value,,}"
+      ;;
+    "")
+      printf 'greedy\n'
+      ;;
+    *)
+      printf '%s\n' "${value,,}"
+      ;;
+  esac
+}
+
+trim_url_trailing_slash() {
+  local value=${1:-}
+  while [[ "$value" == */ ]]; do
+    value=${value%/}
+  done
+  printf '%s\n' "$value"
+}
+
+normalize_hf_download_route_mode() {
+  case "${1,,}" in
+    ""|auto)
+      printf 'auto\n'
+      ;;
+    official)
+      printf 'official\n'
+      ;;
+    foreign|domestic|mirror)
+      printf 'mirror\n'
+      ;;
+    *)
+      printf '%s\n' "${1,,}"
+      ;;
+  esac
+}
+
+dflash_repo_model_ref() {
+  local method ref
+  method=$(effective_speculative_method)
+  [[ "$method" == "dflash" ]] || return 1
+  ref=$(effective_speculative_model)
+  [[ -n "$ref" ]] || return 1
+  case "$ref" in
+    /*|./*|../*|~/*|file://*|http://*|https://*)
+      return 1
+      ;;
+  esac
+  [[ ! -e "$ref" ]] || return 1
+  [[ "$ref" == */* ]] || return 1
+  printf '%s\n' "$ref"
+}
+
+measure_network_url_ms() {
+  local url=$1
+  local timeout_seconds=${2:-6}
+  local start end elapsed
+  start=$(date +%s%3N)
+
+  if command -v curl >/dev/null 2>&1; then
+    curl -L --max-time "$timeout_seconds" --connect-timeout "$timeout_seconds" \
+      --fail --silent --show-error --output /dev/null "$url" >/dev/null 2>&1 || return 1
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q --timeout="$timeout_seconds" -O /dev/null "$url" >/dev/null 2>&1 || return 1
+  else
+    return 1
+  fi
+
+  end=$(date +%s%3N)
+  elapsed=$((end - start))
+  (( elapsed > 0 )) || elapsed=1
+  printf '%s\n' "$elapsed"
+}
+
+probe_hf_download_route() {
+  local mode=$1
+  local endpoint=$2
+  local timeout_seconds=${HF_PREFLIGHT_SAMPLE_TIMEOUT_SECONDS:-5}
+  local probe_model=${HF_ROUTE_PROBE_MODEL:-openai-community/gpt2}
+  local probe_url sample_ms
+
+  endpoint=$(trim_url_trailing_slash "$endpoint")
+  probe_url="$endpoint/api/models/$probe_model"
+  if ! sample_ms=$(measure_network_url_ms "$probe_url" "$timeout_seconds"); then
+    printf 'Preflight: DFlash %-8s route unavailable at %s\n' "$mode" "$probe_url" >&2
+    return 1
+  fi
+  printf 'Preflight: DFlash %-8s route %5sms  %s\n' "$mode" "$sample_ms" "$probe_url" >&2
+  printf '%s\t%s\t%s\n' "$sample_ms" "$mode" "$endpoint"
+}
+
+configure_dflash_download_route() {
+  local mode selected_line line
+  local -a measurements=()
+
+  HF_ACTIVE_ENDPOINT=""
+  HF_ROUTE_MODE_ACTIVE=""
+
+  if ! dflash_repo_model_ref >/dev/null 2>&1; then
+    return 0
+  fi
+
+  if [[ -n "${HF_ENDPOINT:-}" ]]; then
+    HF_ACTIVE_ENDPOINT=$(trim_url_trailing_slash "$HF_ENDPOINT")
+    HF_ROUTE_MODE_ACTIVE=custom
+    return 0
+  fi
+
+  mode=$(normalize_hf_download_route_mode "${HF_DOWNLOAD_ROUTE_MODE:-auto}")
+  case "$mode" in
+    official)
+      HF_ACTIVE_ENDPOINT=$(trim_url_trailing_slash "$HF_OFFICIAL_ENDPOINT")
+      HF_ROUTE_MODE_ACTIVE=official
+      return 0
+      ;;
+    mirror)
+      HF_ACTIVE_ENDPOINT=$(trim_url_trailing_slash "$HF_MIRROR_ENDPOINT")
+      HF_ROUTE_MODE_ACTIVE=mirror
+      return 0
+      ;;
+    auto)
+      ;;
+    *)
+      echo "ERROR: HF_DOWNLOAD_ROUTE_MODE must be auto, official, mirror, foreign, or domestic." >&2
+      return 1
+      ;;
+  esac
+
+  line=$(probe_hf_download_route official "$HF_OFFICIAL_ENDPOINT" || true)
+  [[ -n "$line" ]] && measurements+=("$line")
+  line=$(probe_hf_download_route mirror "$HF_MIRROR_ENDPOINT" || true)
+  [[ -n "$line" ]] && measurements+=("$line")
+
+  if ((${#measurements[@]} == 0)); then
+    HF_ACTIVE_ENDPOINT=$(trim_url_trailing_slash "$HF_OFFICIAL_ENDPOINT")
+    HF_ROUTE_MODE_ACTIVE=fallback-official
+    echo "Preflight: no Hugging Face route probe succeeded; falling back to $HF_ACTIVE_ENDPOINT." >&2
+    return 0
+  fi
+
+  selected_line=$(printf '%s\n' "${measurements[@]}" | sort -n -k1,1 | head -n 1)
+  HF_ROUTE_MODE_ACTIVE=$(printf '%s\n' "$selected_line" | awk -F '\t' '{print $2}')
+  HF_ACTIVE_ENDPOINT=$(printf '%s\n' "$selected_line" | awk -F '\t' '{print $3}')
+}
+
+current_dflash_download_route_label() {
+  local mode
+
+  if [[ "$(effective_speculative_method)" != "dflash" ]]; then
+    printf 'n/a\n'
+    return 0
+  fi
+
+  if ! dflash_repo_model_ref >/dev/null 2>&1; then
+    printf 'local path\n'
+    return 0
+  fi
+
+  if [[ -n "${HF_ACTIVE_ENDPOINT:-}" ]]; then
+    printf '%s (%s)\n' "${HF_ROUTE_MODE_ACTIVE:-custom}" "$HF_ACTIVE_ENDPOINT"
+    return 0
+  fi
+
+  if [[ -n "${HF_ENDPOINT:-}" ]]; then
+    printf 'custom (%s)\n' "$(trim_url_trailing_slash "$HF_ENDPOINT")"
+    return 0
+  fi
+
+  mode=$(normalize_hf_download_route_mode "${HF_DOWNLOAD_ROUTE_MODE:-auto}")
+  case "$mode" in
+    auto)
+      printf 'auto (official/mirror probe at launch)\n'
+      ;;
+    official)
+      printf 'pinned official (%s)\n' "$(trim_url_trailing_slash "$HF_OFFICIAL_ENDPOINT")"
+      ;;
+    mirror)
+      printf 'pinned mirror (%s)\n' "$(trim_url_trailing_slash "$HF_MIRROR_ENDPOINT")"
+      ;;
+    *)
+      printf 'invalid (%s)\n' "$mode"
+      ;;
+  esac
+}
+
+current_speculative_label() {
+  local method tokens draft_ref suffix
+
+  method=$(effective_speculative_method)
+  tokens=$(effective_speculative_tokens)
+
+  if [[ -z "$method" || ! "$tokens" =~ ^[0-9]+$ || "$tokens" == "0" ]]; then
+    printf 'disabled\n'
+    return 0
+  fi
+
+  suffix=""
+  if [[ "$(effective_speculative_use_local_argmax_reduction)" == "1" ]]; then
+    suffix="; local-argmax"
+  fi
+
+  if [[ "$method" == "dflash" ]]; then
+    draft_ref=$(effective_speculative_model)
+    draft_ref=${draft_ref:-draft-not-set}
+    draft_ref=${draft_ref##*/}
+    if [[ "${draft_ref,,}" == *dflash2* ]]; then
+      printf 'dflash2/%s (%s%s)\n' "$tokens" "$draft_ref" "$suffix"
+    else
+      printf 'dflash/%s (%s%s)\n' "$tokens" "$draft_ref" "$suffix"
+    fi
+  else
+    printf '%s/%s%s\n' "$method" "$tokens" "$suffix"
+  fi
+}
+
+profile_speculative_label() {
+  local file=$1
+  local method tokens spec_json spec_model
+
+  method=$(normalize_speculative_method_value "$(read_profile_value "$file" SPECULATIVE_METHOD)")
+  tokens=$(read_profile_value "$file" SPECULATIVE_TOKENS)
+  spec_json=$(read_profile_value "$file" SPECULATIVE_CONFIG)
+  spec_model=$(read_profile_value "$file" SPECULATIVE_MODEL)
+
+  if [[ -z "$method" && -n "$spec_json" ]]; then
+    method=$(normalize_speculative_method_value "$(json_config_field "$spec_json" method 2>/dev/null || true)")
+  fi
+  if [[ -z "$spec_model" && -n "$spec_json" ]]; then
+    spec_model=$(json_config_field "$spec_json" model 2>/dev/null || true)
+  fi
+  if [[ -z "$tokens" && -n "$spec_json" ]]; then
+    tokens=$(json_config_field "$spec_json" num_speculative_tokens 2>/dev/null || true)
+  fi
+  if [[ -z "$tokens" ]]; then
+    tokens=$(read_profile_value "$file" MTP_K)
+  fi
+
+  if [[ -z "$method" && -n "$spec_model" ]]; then
+    method=$(infer_speculative_method_from_model_ref "$spec_model")
+  fi
+  if [[ -z "$method" && "$tokens" =~ ^[0-9]+$ ]] && (( tokens > 0 )); then
+    method=mtp
+  fi
+
+  if [[ -z "$method" || ! "$tokens" =~ ^[0-9]+$ || "$tokens" == "0" ]]; then
+    printf 'off\n'
+    return 0
+  fi
+
+  if [[ "$method" == "dflash" && -n "$spec_model" ]]; then
+    if [[ "${spec_model,,}" == *dflash2* ]]; then
+      printf 'dflash2:%s\n' "$tokens"
+    else
+      printf 'dflash:%s\n' "$tokens"
+    fi
+  else
+    printf '%s:%s\n' "$method" "$tokens"
+  fi
+}
+
+ROUTE_PROFILE_KEYS=(
+  MODE
+  MODEL_FAMILY
+  MODEL_VARIANT
+  QUANTIZATION
+  KV_CACHE_DTYPE
+  KV_CACHE_MIB
+  VLLM_KV_CACHE_LAYOUT
+  DECODE_CONTEXT_PARALLEL_SIZE
+  ENABLE_YARN
+  MAX_MODEL_LEN
+  GPU_UTIL
+  MAX_BATCHED_TOKENS
+  MAX_NUM_SEQS
+  LONG_PREFILL_TOKEN_THRESHOLD
+  NO_ASYNC_SCHEDULING
+  SPECULATIVE_METHOD
+  SPECULATIVE_TOKENS
+  SPECULATIVE_DRAFT_SAMPLE_METHOD
+  MESSAGE_TYPE
+  MM_PROCESSOR_KWARGS
+)
+
+PROFILE_RESET_KEYS=(
+  MODEL_FAMILY
+  MODEL_VARIANT
+  QUANTIZATION
+  KV_CACHE_DTYPE
+  KV_CACHE_MIB
+  VLLM_KV_CACHE_LAYOUT
+  DECODE_CONTEXT_PARALLEL_SIZE
+  ENABLE_YARN
+  MAX_MODEL_LEN
+  GPU_UTIL
+  MAX_BATCHED_TOKENS
+  MAX_NUM_SEQS
+  LONG_PREFILL_TOKEN_THRESHOLD
+  NO_ASYNC_SCHEDULING
+  SPECULATIVE_METHOD
+  SPECULATIVE_TOKENS
+  SPECULATIVE_DRAFT_SAMPLE_METHOD
+  MESSAGE_TYPE
+  MM_PROCESSOR_KWARGS
+)
+
+# Tracks the optional MODE value installed by the last profile. This lets a
+# later mode-less profile preserve the launcher's current mode without
+# retaining an explicit MODE from an older profile.
+PROFILE_MODE_APPLIED=0
+PROFILE_MODE_PREVIOUS=
+
+NON_INTERACTIVE_CONFIG_KEYS=(
+  MODEL_DIR
+  SERVED_NAME
+  SPECULATIVE_MODEL
+  PER_REQUEST_SPEC_DECODE_METRICS
+  PROFILE_DIR
+  PROFILE
+  PROFILE_FILE
+  PLE_PLACEMENT
+  GGUF_QSA_CPU_GIB
+  GGUF_QSA_GPU_MIB
+  GGUF_EXPERT_CPU_GIB
+  GGUF_EXPERT_CACHE_SLOTS
+  GGUF_FILE
+  GGUF_MM_PROJ
+  MODE
+  PORT
+  SERVICE_SCOPE
+  API_ALLOWED_ORIGINS
+  GPU_DEVICES
+  TP_SIZE
+  PP_SIZE
+  CHAT_TEMPLATE_FILE
+  CHAT_TEMPLATE_PRESET
+  TEMPLATE_DIR
+  REASONING_PARSER
+  DEFAULT_CHAT_TEMPLATE_KWARGS
+  REASONING_MODE
+  REASONING_BUDGET
+  ENABLE_AUTO_TOOL_CHOICE
+  TOOL_CALL_PARSER
+  TOOL_PARSER_PLUGIN
+  ENABLE_PREFIX_CACHING
+  KV_DISK_CACHE_DIR
+  KV_DISK_CPU_BYTES
+  ENABLE_YARN
+  ENABLE_PROMPT_TOKENS_DETAILS
+  DISABLE_PREFIX_CACHING
+  VLLM_ENFORCE_STRICT_TOOL_CALLING
+  MAMBA_CACHE_MODE
+  ENFORCE_EAGER
+  CUSTOM_ALL_REDUCE_MODE
+  DISABLE_LOG_STATS
+  RUNTIME_ROOT
+  LOG_DIR
+  STATE_FILE
+  START_TIMEOUT
+  MM_IMAGE_LIMIT
+  MM_LIMIT_JSON
+  CUDA_VISIBLE_DEVICES
+  CUDA_DEVICE_ORDER
+)
+
+NON_INTERACTIVE_BOOLEAN_KEYS=(
+  LANGUAGE_MODEL_ONLY
+  SKIP_MM_PROFILING
+  ENABLE_AUTO_TOOL_CHOICE
+  ENABLE_PREFIX_CACHING
+  ENABLE_YARN
+  ENABLE_PROMPT_TOKENS_DETAILS
+  DISABLE_PREFIX_CACHING
+  VLLM_ENFORCE_STRICT_TOOL_CALLING
+  ENFORCE_EAGER
+  NO_ASYNC_SCHEDULING
+  DISABLE_HYBRID_KV_CACHE_MANAGER
+  DISABLE_CUSTOM_ALL_REDUCE
+  DISABLE_LOG_STATS
+  VLLM_ALLOW_LONG_MAX_MODEL_LEN
+  VLLM_TURBOQUANT_SPEC_DECODE_CHUNK_SIZE
+  VLLM_INT8KV_FA_CASCADE_DEQUANT
+  VLLM_INT8KV_FA_CONTINUATION_DEQUANT
+  VLLM_INT8KV_FA_PREFILL
+  SPECULATIVE_DISABLE_PADDED_DRAFTER_BATCH
+  SPECULATIVE_USE_LOCAL_ARGMAX_REDUCTION
+)
+
+declare -A CONFIG_FLAG_TO_KEY=()
+declare -A CONFIG_KNOWN_KEYS=()
+declare -A CONFIG_BOOLEAN_KEYS=()
+declare -A CONFIG_OVERRIDE_SOURCE=()
+declare -A CONFIG_OVERRIDE_UNSET=()
+CONFIG_REGISTRY_INITIALIZED=0
+
+config_key_to_flag() {
+  local key=${1,,}
+  key=${key//_/-}
+  printf -- '--%s\n' "$key"
+}
+
+normalize_config_key() {
+  local raw=${1#--}
+  local key=${raw//-/_}
+  key=${key^^}
+  [[ "$key" =~ ^[A-Z_][A-Z0-9_]*$ ]] || die "Invalid config key: $1"
+  printf '%s\n' "$key"
+}
+
+normalize_custom_all_reduce_mode() {
+  case "${1,,}" in
+    ""|auto)
+      printf 'auto\n'
+      ;;
+    off)
+      printf 'off\n'
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+current_custom_all_reduce_label() {
+  local mode=""
+
+  if [[ -n "${CUSTOM_ALL_REDUCE_MODE:-}" ]]; then
+    mode=$(normalize_custom_all_reduce_mode "$CUSTOM_ALL_REDUCE_MODE") || {
+      printf 'invalid (%s)\n' "$CUSTOM_ALL_REDUCE_MODE"
+      return 0
+    }
+    if [[ "$mode" == off ]]; then
+      printf 'off\n'
+      return 0
+    fi
+  elif [[ "${DISABLE_CUSTOM_ALL_REDUCE:-0}" == 1 ]]; then
+    printf 'off (legacy setting)\n'
+    return 0
+  fi
+  if [[ "${MODEL_FAMILY:-}" == deepseek_v41 ]]; then
+    printf 'auto (P2P check, NCCL fallback)\n'
+    return 0
+  fi
+  if [[ -n "${FLASH_NEXT_ROUTE:-}" ]]; then
+    if [[ "${NCCL_P2P_DISABLE:-0}" == 1 || "${VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC:-1}" == 0 ]]; then
+      printf 'NCCL\n'
+    else
+      printf 'FlashInfer PCIe IPC with NCCL fallback\n'
+    fi
+    return 0
+  fi
+  if [[ "$mode" == auto ]]; then
+    printf 'auto (TP NVLink/XGMI + P2P)\n'
+  else
+    printf 'auto (legacy default)\n'
+  fi
+}
+
+init_config_registry() {
+  [[ "$CONFIG_REGISTRY_INITIALIZED" == "1" ]] && return 0
+
+  local key
+  for key in "${ROUTE_PROFILE_KEYS[@]}" "${NON_INTERACTIVE_CONFIG_KEYS[@]}"; do
+    [[ -n "$key" ]] || continue
+    CONFIG_KNOWN_KEYS["$key"]=1
+    CONFIG_FLAG_TO_KEY["$(config_key_to_flag "$key")"]="$key"
+  done
+  for key in "${NON_INTERACTIVE_BOOLEAN_KEYS[@]}"; do
+    [[ -n "$key" ]] || continue
+    CONFIG_BOOLEAN_KEYS["$key"]=1
+  done
+  CONFIG_REGISTRY_INITIALIZED=1
+}
+
+config_key_has_override() {
+  local key=$1
+  [[ -n "${CONFIG_OVERRIDE_SOURCE[$key]+x}" ]]
+}
+
+config_key_has_explicit_value() {
+  local key=$1
+  [[ -n "${CONFIG_OVERRIDE_SOURCE[$key]+x}" && -z "${CONFIG_OVERRIDE_UNSET[$key]+x}" ]]
+}
+
+config_key_is_boolean() {
+  local key=$1
+  [[ -n "${CONFIG_BOOLEAN_KEYS[$key]+x}" ]]
+}
+
+env_var_is_exported() {
+  printenv "$1" >/dev/null 2>&1
+}
+
+set_config_override() {
+  local key=$1
+  local value=$2
+  local source=${3:-cli}
+
+  printf -v "$key" '%s' "$value"
+  export "$key"
+  CONFIG_OVERRIDE_SOURCE["$key"]="$source"
+  unset "CONFIG_OVERRIDE_UNSET[$key]"
+}
+
+unset_config_override() {
+  local key=$1
+  local source=${2:-cli}
+
+  unset "$key"
+  CONFIG_OVERRIDE_SOURCE["$key"]="$source"
+  CONFIG_OVERRIDE_UNSET["$key"]=1
+}
+
+config_key_from_flag() {
+  local flag=$1
+  local key=${CONFIG_FLAG_TO_KEY[$flag]:-}
+  [[ -n "$key" ]] || return 1
+  printf '%s\n' "$key"
+}
+
+parse_set_assignment() {
+  local assignment=$1
+  local source=${2:-cli}
+  local key value
+
+  [[ "$assignment" == *=* ]] || die "--set expects KEY=VALUE."
+  key=$(normalize_config_key "${assignment%%=*}")
+  value=${assignment#*=}
+  set_config_override "$key" "$value" "$source"
+}
+
+register_env_config_overrides() {
+  init_config_registry
+
+  local key
+  for key in "${!CONFIG_KNOWN_KEYS[@]}"; do
+    env_var_is_exported "$key" || continue
+    config_key_has_override "$key" && continue
+    CONFIG_OVERRIDE_SOURCE["$key"]=env
+    if [[ -z "${!key:-}" ]]; then
+      CONFIG_OVERRIDE_UNSET["$key"]=1
+    fi
+  done
+}
+
+apply_launcher_path_defaults() {
+  RUNTIME_ROOT=${RUNTIME_ROOT:-"$MANAGER_ROOT"}
+  PROFILE_DIR=${PROFILE_DIR:-"$MANAGER_ROOT/profiles"}
+  LOG_DIR=${LOG_DIR:-"$MANAGER_ROOT/run-logs"}
+
+  if config_key_has_override PROFILE_DIR && ! config_key_has_explicit_value TEMPLATE_DIR; then
+    TEMPLATE_DIR="$PROFILE_DIR/templates"
+  fi
+  TEMPLATE_DIR=${TEMPLATE_DIR:-"$PROFILE_DIR/templates"}
+
+  if config_key_has_override LOG_DIR && ! config_key_has_explicit_value STATE_FILE; then
+    STATE_FILE="$LOG_DIR/start-manager.state"
+  fi
+  STATE_FILE=${STATE_FILE:-"$LOG_DIR/start-manager.state"}
+}
+
+parse_launcher_args() {
+  init_config_registry
+
+  local arg key value
+  while (($#)); do
+    arg=$1
+    shift
+    case "$arg" in
+      --non-interactive)
+        NON_INTERACTIVE=1
+        ;;
+      --print-config)
+        PRINT_CONFIG=1
+        NON_INTERACTIVE=1
+        ;;
+      --set)
+        (($#)) || die "--set expects KEY=VALUE."
+        parse_set_assignment "$1" cli
+        shift
+        NON_INTERACTIVE=1
+        ;;
+      --set=*)
+        parse_set_assignment "${arg#--set=}" cli
+        NON_INTERACTIVE=1
+        ;;
+      --unset)
+        (($#)) || die "--unset expects KEY."
+        key=$(normalize_config_key "$1")
+        unset_config_override "$key" cli
+        shift
+        NON_INTERACTIVE=1
+        ;;
+      --unset=*)
+        key=$(normalize_config_key "${arg#--unset=}")
+        unset_config_override "$key" cli
+        NON_INTERACTIVE=1
+        ;;
+      --*=*)
+        key=$(config_key_from_flag "${arg%%=*}") || die "Unknown option: ${arg%%=*}"
+        value=${arg#*=}
+        set_config_override "$key" "$value" cli
+        NON_INTERACTIVE=1
+        ;;
+      --*)
+        key=$(config_key_from_flag "$arg") || die "Unknown option: $arg"
+        if config_key_is_boolean "$key" && { (($# == 0)) || [[ "${1:-}" == --* ]]; }; then
+          value=1
+        else
+          (($#)) || die "Option $arg expects a value."
+          value=$1
+          shift
+        fi
+        set_config_override "$key" "$value" cli
+        NON_INTERACTIVE=1
+        ;;
+      *)
+        die "Unknown positional argument: $arg"
+        ;;
+    esac
+  done
+}
+
+reset_route_profile_fields() {
+  local key
+  for key in "${PROFILE_RESET_KEYS[@]}"; do
+    config_key_has_override "$key" && continue
+    unset "$key"
+  done
+}
+
+profile_key_is_allowed() {
+  case "$1" in
+MODE|MODEL_FAMILY|MODEL_VARIANT|QUANTIZATION|KV_CACHE_DTYPE|KV_CACHE_MIB|VLLM_KV_CACHE_LAYOUT|DECODE_CONTEXT_PARALLEL_SIZE|ENABLE_YARN|MAX_MODEL_LEN|GPU_UTIL|\
+MAX_BATCHED_TOKENS|MAX_NUM_SEQS|LONG_PREFILL_TOKEN_THRESHOLD|NO_ASYNC_SCHEDULING|\
+SPECULATIVE_METHOD|SPECULATIVE_TOKENS|SPECULATIVE_DRAFT_SAMPLE_METHOD|MESSAGE_TYPE|MM_PROCESSOR_KWARGS)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+derive_yarn_overrides() {
+  [[ "${ENABLE_YARN:-0}" == "1" ]] || return 0
+
+  local model_dir=${MODEL_DIR:-}
+  local target_len=${MAX_MODEL_LEN:-}
+  [[ -d "$model_dir" ]] || {
+    echo "ERROR: ENABLE_YARN requires a local MODEL_DIR with config.json." >&2
+    return 1
+  }
+  [[ "$target_len" =~ ^[1-9][0-9]*$ ]] || {
+    echo "ERROR: ENABLE_YARN requires a positive MAX_MODEL_LEN." >&2
+    return 1
+  }
+
+  local merged
+  merged=$(python3 - "$model_dir/config.json" "$target_len" "${HF_OVERRIDES_JSON:-}" <<'PY'
+import json
+import sys
+
+config_path, target_text, existing_text = sys.argv[1:]
+target = int(target_text)
+try:
+    with open(config_path, encoding="utf-8") as stream:
+        config = json.load(stream)
+except (OSError, json.JSONDecodeError) as exc:
+    raise SystemExit(f"cannot read model config for YaRN: {exc}")
+
+text_config = config.get("text_config")
+if not isinstance(text_config, dict):
+    text_config = config
+native = text_config.get("max_position_embeddings")
+if not isinstance(native, int) or native <= 0:
+    raise SystemExit("model config has no positive max_position_embeddings for YaRN")
+if target <= native:
+    raise SystemExit(
+        f"YaRN requires MAX_MODEL_LEN ({target}) to exceed native context ({native})"
+    )
+
+factor = target / native
+generated = {
+    "text_config": {
+        "max_position_embeddings": target,
+        "rope_parameters": {
+            "rope_type": "yarn",
+            "factor": factor,
+            "original_max_position_embeddings": native,
+        },
+    },
+    "max_model_len": target,
+}
+try:
+    existing = json.loads(existing_text) if existing_text else {}
+except json.JSONDecodeError as exc:
+    raise SystemExit(f"HF_OVERRIDES_JSON is not valid JSON: {exc}")
+if not isinstance(existing, dict):
+    raise SystemExit("HF_OVERRIDES_JSON must be a JSON object")
+
+def merge(dst, src, path=()):
+    for key, value in src.items():
+        if key not in dst:
+            dst[key] = value
+        elif isinstance(dst[key], dict) and isinstance(value, dict):
+            merge(dst[key], value, path + (key,))
+        elif dst[key] != value:
+            dotted = ".".join(path + (key,))
+            raise SystemExit(f"HF_OVERRIDES_JSON conflicts with derived YaRN field: {dotted}")
+
+merge(existing, generated)
+print(json.dumps(existing, separators=(",", ":")))
+PY
+  ) || return 1
+  HF_OVERRIDES_JSON=$merged
+  export HF_OVERRIDES_JSON
+}
+
+validate_profile_keys_for_launcher() {
+  local file=$1
+  local key invalid=0 duplicate
+  duplicate=$(sed -nE 's/^([A-Za-z_][A-Za-z0-9_]*)=.*/\1/p' "$file" | sort | uniq -d)
+  if [[ -n "$duplicate" ]]; then
+    while IFS= read -r key; do
+      [[ -n "$key" ]] || continue
+      echo "ERROR: duplicate profile key $key in $file" >&2
+      invalid=1
+    done <<< "$duplicate"
+  fi
+  if sed -nE '/^[[:space:]]*($|#)/d; /^[A-Za-z_][A-Za-z0-9_]*=.*/d' "$file" | grep -q .; then
+    echo "ERROR: invalid profile syntax in $file" >&2
+    invalid=1
+  fi
+  while IFS= read -r key; do
+    [[ -n "$key" ]] || continue
+    if ! profile_key_is_allowed "$key"; then
+      echo "ERROR: $key is not allowed in route profile $file" >&2
+      invalid=1
+    fi
+  done < <(sed -nE 's/^([A-Za-z_][A-Za-z0-9_]*)=.*/\1/p' "$file" | sort -u)
+  (( invalid == 0 ))
+}
+
+source_profile_defaults() {
+  local file=$1
+  [[ -f "$file" ]] || return 0
+  validate_profile_keys_for_launcher "$file" || return 1
+
+  local key value
+  while IFS= read -r key; do
+    [[ -n "$key" ]] || continue
+    if config_key_has_override "$key" || [[ ${!key+x} ]]; then
+      continue
+    fi
+    value=$(read_profile_value "$file" "$key")
+    printf -v "$key" '%s' "$value"
+    export "$key"
+  done < <(sed -nE 's/^([A-Za-z_][A-Za-z0-9_]*)=.*/\1/p' "$file" | sort -u)
+}
+
+apply_profile_overrides() {
+  local file=$1
+  [[ -f "$file" ]] || return 0
+  validate_profile_keys_for_launcher "$file" || return 1
+
+  local key value profile_mode
+  reset_route_profile_fields
+  profile_mode=$(read_profile_value "$file" MODE)
+  if [[ -n "$profile_mode" ]] && ! config_key_has_override MODE; then
+    PROFILE_MODE_PREVIOUS=${MODE:-}
+  fi
+  if [[ "$PROFILE_MODE_APPLIED" == "1" ]] && ! config_key_has_override MODE; then
+    if [[ -n "$PROFILE_MODE_PREVIOUS" ]]; then
+      MODE=$PROFILE_MODE_PREVIOUS
+      export MODE
+    else
+      unset MODE
+    fi
+    PROFILE_MODE_APPLIED=0
+    PROFILE_MODE_PREVIOUS=
+  fi
+  while IFS= read -r key; do
+    [[ -n "$key" ]] || continue
+    config_key_has_override "$key" && continue
+    value=$(read_profile_value "$file" "$key")
+    if [[ "$key" == GPU_UTIL ]]; then
+      value=$(docker_profile_gpu_util "$file" "$value")
+    fi
+    printf -v "$key" '%s' "$value"
+    export "$key"
+    if [[ "$key" == MODE ]]; then
+      PROFILE_MODE_APPLIED=1
+    fi
+  done < <(sed -nE 's/^([A-Za-z_][A-Za-z0-9_]*)=.*/\1/p' "$file" | sort -u)
+}
+
+resolve_profile_file() {
+  local file renamed=""
+  if [[ -n "${PROFILE_FILE:-}" ]]; then
+    file=$PROFILE_FILE
+  elif [[ -n "${PROFILE:-}" ]]; then
+    file="$PROFILE_DIR/$PROFILE"
+  else
+    return 1
+  fi
+  if [[ -f "$file" ]]; then
+    printf '%s\n' "$file"
+    return 0
+  fi
+  if [[ -z "${PROFILE_FILE:-}" && -f "${file%.env}.env" ]]; then
+    printf '%s\n' "${file%.env}.env"
+    return 0
+  fi
+  # Resolve old shipped profile names in saved launcher state and scripts.
+  case "${file%.env}" in
+    "$PROFILE_DIR"/2x2080Ti/qwen27b/*|"$PROFILE_DIR"/2xT10/qwen27b/*|"$PROFILE_DIR"/4xT10/qwen27b/*)
+      renamed=${file#"$PROFILE_DIR"/}
+      renamed="$PROFILE_DIR/${renamed/\/qwen27b\//\/qwen38-27b\/}"
+      ;;
+    "$PROFILE_DIR"/2x2080Ti/qwen35b/*)
+      renamed="$PROFILE_DIR/2x2080Ti/qwen36-35b/${file#"$PROFILE_DIR"/2x2080Ti/qwen35b/}"
+      ;;
+    "$PROFILE_DIR"/2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-2x500K-text-image)
+      renamed="${file%/*}/dflash2-fp8kv-2x524K-text-image.env"
+      ;;
+    "$PROFILE_DIR"/2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-4x250K-text-image)
+      renamed="${file%/*}/dflash2-fp8kv-4x262K-text-image.env"
+      ;;
+    "$PROFILE_DIR"/2xT10/inkling-2-mini/official/*|"$PROFILE_DIR"/4xT10/inkling-2-mini/official/*)
+      renamed="${file/\/inkling-2-mini\/official\//\/inkling-2-mini\/}"
+      ;;
+  esac
+  if [[ -n "$renamed" && -f "${renamed%.env}.env" ]]; then
+    printf '%s\n' "${renamed%.env}.env"
+    return 0
+  fi
+  return 1
+}
+
+is_docker_tp4_t10_qwen_profile() {
+  [[ "${TP_SIZE:-}" == 4 &&
+     "${MODEL_FAMILY:-}" == qwen35 ]] || return 1
+  local profile_file
+  profile_file=$(resolve_profile_file) || return 1
+  [[ "$profile_file" == "$PROFILE_DIR"/4xT10/@(qwen38-27b|qwen27b)/* ]]
+}
+
+docker_t10_220k_prefix_cache() {
+  local profile_file=${1:-}
+  if [[ -z "$profile_file" ]]; then
+    profile_file=$(resolve_profile_file) || return 1
+  fi
+  [[ "$profile_file" == "$PROFILE_DIR"/4xT10/@(qwen38-27b|qwen27b)/w8a16/dflash2-fp8kv-2x220K-text-only.env &&
+     "$(current_prefix_cache_label)" == enabled ]]
+}
+
+docker_profile_gpu_util() {
+  local file=$1 value=$2 route
+  if [[ "$file" == "$PROFILE_DIR"/4xT10/@(qwen38-27b|qwen27b)/* ]]; then
+    route=${file#"$PROFILE_DIR"/4xT10/}
+    case "${route#*/}:$value" in
+      w8a16/dflash2-fp16kv-1x240K-text-image.env:0.96|w8a16/dflash2-fp16kv-1x240K-text-image.env:0.965)
+        value=0.96
+        [[ "$(current_prefix_cache_label)" == enabled ]] && value=0.965
+        ;;
+      w8a16/dflash2-fp8kv-2x220K-text-only.env:0.9[46]|w8a16/dflash2-fp8kv-2x220K-text-only.env:0.948)
+        value=0.94
+        docker_t10_220k_prefix_cache "$file" && value=0.948
+        ;;
+      # Leave space for prefill workspaces beside the fixed KV cache.
+      *:0.96) value=0.94 ;;
+    esac
+  fi
+  printf '%s\n' "$value"
+}
+
+load_manager_state() {
+  [[ -f "$STATE_FILE" ]] || return 0
+  # shellcheck disable=SC1090
+  source "$STATE_FILE"
+}
+
+save_manager_state() {
+  mkdir -p "$LOG_DIR"
+  {
+    printf 'MODEL_DIR=%q\n' "${MODEL_DIR:-}"
+    printf 'PROFILE_DIR=%q\n' "${PROFILE_DIR:-}"
+    printf 'TEMPLATE_DIR=%q\n' "${TEMPLATE_DIR:-}"
+    printf 'PROFILE=%q\n' "${PROFILE:-}"
+    printf 'MODEL_FAMILY=%q\n' "${MODEL_FAMILY:-}"
+    printf 'MODEL_VARIANT=%q\n' "${MODEL_VARIANT:-}"
+    printf 'SERVED_NAME=%q\n' "${SERVED_NAME:-}"
+    printf 'GPU_DEVICES=%q\n' "${GPU_DEVICES:-}"
+    printf 'TP_SIZE=%q\n' "${TP_SIZE:-}"
+    printf 'PP_SIZE=%q\n' "${PP_SIZE:-}"
+    printf 'QUANTIZATION=%q\n' "${QUANTIZATION:-}"
+    printf 'KV_CACHE_MIB=%q\n' "${KV_CACHE_MIB:-}"
+    printf 'KV_CACHE_DTYPE=%q\n' "${KV_CACHE_DTYPE:-}"
+    printf 'VLLM_KV_CACHE_LAYOUT=%q\n' "${VLLM_KV_CACHE_LAYOUT:-}"
+    printf 'DECODE_CONTEXT_PARALLEL_SIZE=%q\n' "${DECODE_CONTEXT_PARALLEL_SIZE:-}"
+    printf 'MAMBA_CACHE_MODE=%q\n' "${MAMBA_CACHE_MODE:-}"
+    printf 'ENABLE_PREFIX_CACHING=%q\n' "${ENABLE_PREFIX_CACHING:-1}"
+    printf 'KV_DISK_CACHE_DIR=%q\n' "${KV_DISK_CACHE_DIR:-}"
+    printf 'KV_DISK_CPU_BYTES=%q\n' "${KV_DISK_CPU_BYTES:-}"
+    printf 'ENABLE_PROMPT_TOKENS_DETAILS=%q\n' "${ENABLE_PROMPT_TOKENS_DETAILS:-1}"
+    printf 'MAX_MODEL_LEN=%q\n' "${MAX_MODEL_LEN:-}"
+    printf 'GPU_UTIL=%q\n' "${GPU_UTIL:-}"
+    printf 'MAX_BATCHED_TOKENS=%q\n' "${MAX_BATCHED_TOKENS:-}"
+    printf 'MAX_NUM_SEQS=%q\n' "${MAX_NUM_SEQS:-}"
+    printf 'LONG_PREFILL_TOKEN_THRESHOLD=%q\n' "${LONG_PREFILL_TOKEN_THRESHOLD:-}"
+    printf 'MTP_K=%q\n' "${MTP_K:-}"
+    printf 'SPECULATIVE_METHOD=%q\n' "${SPECULATIVE_METHOD:-}"
+    printf 'SPECULATIVE_MODEL=%q\n' "${SPECULATIVE_MODEL:-}"
+    printf 'SPECULATIVE_TOKENS=%q\n' "${SPECULATIVE_TOKENS:-}"
+    printf 'SPECULATIVE_DRAFT_TP_SIZE=%q\n' "${SPECULATIVE_DRAFT_TP_SIZE:-}"
+    printf 'SPECULATIVE_MAX_MODEL_LEN=%q\n' "${SPECULATIVE_MAX_MODEL_LEN:-}"
+    printf 'SPECULATIVE_ATTENTION_BACKEND=%q\n' "${SPECULATIVE_ATTENTION_BACKEND:-}"
+    printf 'SPECULATIVE_KV_CACHE_DTYPE=%q\n' "${SPECULATIVE_KV_CACHE_DTYPE:-}"
+    printf 'SPECULATIVE_DISABLE_PADDED_DRAFTER_BATCH=%q\n' "${SPECULATIVE_DISABLE_PADDED_DRAFTER_BATCH:-0}"
+    printf 'SPECULATIVE_USE_LOCAL_ARGMAX_REDUCTION=%q\n' "${SPECULATIVE_USE_LOCAL_ARGMAX_REDUCTION:-0}"
+    printf 'SPECULATIVE_DRAFT_SAMPLE_METHOD=%q\n' "${SPECULATIVE_DRAFT_SAMPLE_METHOD:-greedy}"
+    printf 'PLE_PLACEMENT=%q\n' "${PLE_PLACEMENT:-}"
+    printf 'GGUF_QSA_CPU_GIB=%q\n' "${GGUF_QSA_CPU_GIB:-0}"
+    printf 'GGUF_QSA_GPU_MIB=%q\n' "${GGUF_QSA_GPU_MIB:-0}"
+    printf 'GGUF_EXPERT_CPU_GIB=%q\n' "${GGUF_EXPERT_CPU_GIB:-0}"
+    printf 'GGUF_EXPERT_CACHE_SLOTS=%q\n' "${GGUF_EXPERT_CACHE_SLOTS:-0}"
+    printf 'GGUF_FILE=%q\n' "${GGUF_FILE:-}"
+    printf 'GGUF_MM_PROJ=%q\n' "${GGUF_MM_PROJ:-}"
+    printf 'PER_REQUEST_SPEC_DECODE_METRICS=%q\n' "${PER_REQUEST_SPEC_DECODE_METRICS:-}"
+    printf 'MESSAGE_TYPE=%q\n' "${MESSAGE_TYPE:-}"
+    printf 'MM_LIMIT_JSON=%q\n' "${MM_LIMIT_JSON:-}"
+    printf 'MM_IMAGE_LIMIT=%q\n' "${MM_IMAGE_LIMIT:-}"
+    printf 'MM_PROCESSOR_KWARGS=%q\n' "${MM_PROCESSOR_KWARGS:-}"
+    printf 'LANGUAGE_MODEL_ONLY=%q\n' "${LANGUAGE_MODEL_ONLY:-}"
+    printf 'SKIP_MM_PROFILING=%q\n' "${SKIP_MM_PROFILING:-}"
+    printf 'HF_OVERRIDES_JSON=%q\n' "${HF_OVERRIDES_JSON:-}"
+    printf 'ADDITIONAL_CONFIG_JSON=%q\n' "${ADDITIONAL_CONFIG_JSON:-}"
+    printf 'SPECULATIVE_CONFIG=%q\n' "${SPECULATIVE_CONFIG:-}"
+    printf 'COMPILATION_CONFIG_JSON=%q\n' "${COMPILATION_CONFIG_JSON:-}"
+    printf 'CHAT_TEMPLATE_FILE=%q\n' "${CHAT_TEMPLATE_FILE:-}"
+    printf 'CHAT_TEMPLATE_PRESET=%q\n' "${CHAT_TEMPLATE_PRESET:-}"
+    printf 'ATTENTION_BACKEND=%q\n' "${ATTENTION_BACKEND:-}"
+    printf 'REASONING_MODE=%q\n' "${REASONING_MODE:-}"
+    printf 'REASONING_PARSER=%q\n' "${REASONING_PARSER:-}"
+    printf 'DEFAULT_CHAT_TEMPLATE_KWARGS=%q\n' "${DEFAULT_CHAT_TEMPLATE_KWARGS:-}"
+    printf 'ENABLE_AUTO_TOOL_CHOICE=%q\n' "${ENABLE_AUTO_TOOL_CHOICE:-0}"
+    printf 'TOOL_CALL_PARSER=%q\n' "${TOOL_CALL_PARSER:-}"
+    printf 'TOOL_PARSER_PLUGIN=%q\n' "${TOOL_PARSER_PLUGIN:-}"
+    printf 'VLLM_ENFORCE_STRICT_TOOL_CALLING=%q\n' "${VLLM_ENFORCE_STRICT_TOOL_CALLING:-}"
+    printf 'ENFORCE_EAGER=%q\n' "${ENFORCE_EAGER:-}"
+    printf 'NO_ASYNC_SCHEDULING=%q\n' "${NO_ASYNC_SCHEDULING:-}"
+    printf 'DISABLE_HYBRID_KV_CACHE_MANAGER=%q\n' "${DISABLE_HYBRID_KV_CACHE_MANAGER:-}"
+    printf 'DISABLE_PREFIX_CACHING=%q\n' "${DISABLE_PREFIX_CACHING:-}"
+    printf 'CUSTOM_ALL_REDUCE_MODE=%q\n' "${CUSTOM_ALL_REDUCE_MODE:-}"
+    printf 'DISABLE_CUSTOM_ALL_REDUCE=%q\n' "${DISABLE_CUSTOM_ALL_REDUCE:-}"
+    printf 'DISABLE_LOG_STATS=%q\n' "${DISABLE_LOG_STATS:-}"
+    printf 'MODE=%q\n' "${MODE:-fast}"
+    printf 'PORT=%q\n' "${PORT:-8000}"
+    printf 'SERVICE_SCOPE=%q\n' "${SERVICE_SCOPE:-local}"
+    printf 'LAST_PID_FILE=%q\n' "${LAST_PID_FILE:-}"
+    printf 'LAST_LOG_FILE=%q\n' "${LAST_LOG_FILE:-}"
+    printf 'LAST_API_LOCAL=%q\n' "${LAST_API_LOCAL:-}"
+    printf 'LAST_API_LAN=%q\n' "${LAST_API_LAN:-}"
+    printf 'LAST_SMOKE_OUTPUT=%q\n' "${LAST_SMOKE_OUTPUT:-}"
+    printf 'LAST_PERF_STATUS=%q\n' "${LAST_PERF_STATUS:-}"
+    printf 'LAST_PERF_NOTE=%q\n' "${LAST_PERF_NOTE:-}"
+    printf 'LAST_PERF_LABEL=%q\n' "${LAST_PERF_LABEL:-}"
+    printf 'LAST_PERF_PREFILL_MEAN=%q\n' "${LAST_PERF_PREFILL_MEAN:-}"
+    printf 'LAST_PERF_PREFILL_MEDIAN=%q\n' "${LAST_PERF_PREFILL_MEDIAN:-}"
+    printf 'LAST_PERF_DECODE_MEAN=%q\n' "${LAST_PERF_DECODE_MEAN:-}"
+    printf 'LAST_PERF_DECODE_MEDIAN=%q\n' "${LAST_PERF_DECODE_MEDIAN:-}"
+    printf 'LAST_PERF_SAMPLES=%q\n' "${LAST_PERF_SAMPLES:-}"
+    printf 'LAST_PERF_LONG_PREFILL=%q\n' "${LAST_PERF_LONG_PREFILL:-}"
+    printf 'LAST_PERF_LONG_DECODE=%q\n' "${LAST_PERF_LONG_DECODE:-}"
+  } > "$STATE_FILE"
+}
+
+list_profiles() {
+  [[ -d "$PROFILE_DIR" ]] || return 0
+  find "$PROFILE_DIR" -type f -name '*.env' -printf '%P\n' | sort
+}
+
+list_profiles_for_model() {
+  local family=$1
+  local quantization=${2:-}
+  local profile profile_file profile_family profile_variant profile_quantization
+
+  while IFS= read -r profile; do
+    [[ -n "$profile" ]] || continue
+    profile_file="$PROFILE_DIR/$profile"
+    profile_family=$(read_profile_value "$profile_file" MODEL_FAMILY)
+    profile_variant=$(read_profile_value "$profile_file" MODEL_VARIANT)
+
+    if ! model_families_match "$family" "$profile_family"; then
+      continue
+    fi
+
+    if [[ "$family" == qwen* && "$quantization" == fp8 && "$profile_variant" != fp8 ]]; then
+      continue
+    fi
+    if [[ "$family" == qwen* && -n "$quantization" && "$quantization" != fp8 && "$profile_variant" == fp8 ]]; then
+      continue
+    fi
+    if [[ "$family" == qwen4_moe && "$profile_family" == qwen4_moe && -n "$quantization" ]]; then
+      profile_quantization=$(read_profile_value "$profile_file" QUANTIZATION)
+      if [[ "$quantization" != "$profile_quantization" &&
+            ( "$quantization" == compressed-tensors || "$profile_quantization" == compressed-tensors ) ]]; then
+        continue
+      fi
+    fi
+
+    printf '%s\n' "$profile"
+  done < <(list_profiles)
+}
+
+model_families_match() {
+  local requested=${1:-}
+  local profile=${2:-}
+
+  [[ -z "$requested" || -z "$profile" || "$requested" == "$profile" ]] && return 0
+  # Keep user profiles written before architecture-specific Qwen families
+  # selectable, while all newly shipped profiles use an exact family.
+  [[ "$profile" == "qwen" && "$requested" == qwen* ]] && return 0
+  [[ "$requested" == "qwen" && "$profile" == qwen* ]] && return 0
+  [[ "$requested" == "gemma" && "$profile" == gemma* ]] && return 0
+  return 1
+}
+
+profile_family_dir() {
+  if [[ -n "${PROFILE:-}" && "$PROFILE" == */* ]]; then
+    local profile_file selected=$PROFILE
+    if profile_file=$(PROFILE_FILE= resolve_profile_file); then
+      selected=${profile_file#"$PROFILE_DIR"/}
+    fi
+    local parent=${selected%/*}
+    [[ "${parent##*/}" == "user" ]] && parent=${parent%/*}
+    printf '%s\n' "$parent"
+    return 0
+  fi
+  case "${MODEL_FAMILY:-}" in
+    gemma*) echo gemma31b ;;
+    qwen4_moe) echo qwen4-35b-a3b ;;
+    qwen4) echo qwen38-flash-next ;;
+    qwen35moe)
+      if [[ "${MODEL_DIR,,} ${SERVED_NAME,,}" == *35b* ]]; then
+        echo qwen36-35b
+      else
+        echo qwen38-27b
+      fi
+      ;;
+    qwen35|qwen|"") echo qwen38-27b ;;
+    inkling2) echo inkling-2-mini ;;
+    deepseek_v41) echo deepseek-v41-flash-1017 ;;
+    *)
+      printf '%s\n' "${MODEL_FAMILY//[^A-Za-z0-9_.-]/-}"
+      ;;
+  esac
+}
+
+sanitize_profile_name() {
+  local name=$1
+  name=${name%.env}
+  name=$(printf '%s' "$name" | sed -E 's/[^A-Za-z0-9_.-]+/-/g; s/^-+//; s/-+$//')
+  [[ -n "$name" ]] || name="user-profile"
+  printf '%s\n' "$name"
+}
+
+write_profile_entry() {
+  local file=$1
+  local key=$2
+  local value=${3:-}
+  [[ -n "$value" ]] || return 0
+  value=${value//\'/}
+  printf "%s='%s'\n" "$key" "$value" >> "$file"
+}
+
+list_template_presets() {
+  [[ -d "$TEMPLATE_DIR" ]] || return 0
+  find "$TEMPLATE_DIR" -type f \( -name '*.jinja' -o -name '*.jinja2' -o -name '*.txt' \) -printf '%P\n' |
+    sort
+}
+
+resolve_template_file() {
+  local template=${1:-}
+  [[ -n "$template" ]] || return 1
+  if [[ -f "$template" ]]; then
+    printf '%s\n' "$template"
+    return 0
+  fi
+  if [[ -f "$TEMPLATE_DIR/$template" ]]; then
+    printf '%s\n' "$TEMPLATE_DIR/$template"
+    return 0
+  fi
+  return 1
+}
+
+current_template_label() {
+  if [[ -n "${CHAT_TEMPLATE_PRESET:-}" ]]; then
+    printf '%s\n' "$CHAT_TEMPLATE_PRESET"
+  elif [[ -n "${CHAT_TEMPLATE_FILE:-}" ]]; then
+    printf '%s\n' "$CHAT_TEMPLATE_FILE"
+  else
+    printf 'model default'
+  fi
+}
+
+current_reasoning_label() {
+  local label="template default"
+  if [[ -n "${DEFAULT_CHAT_TEMPLATE_KWARGS:-}" ]]; then
+    case "${DEFAULT_CHAT_TEMPLATE_KWARGS//[[:space:]]/}" in
+      *'"enable_thinking":false'*|*"\"enable_thinking\":false"*)
+        label="thinking off"
+        ;;
+      *'"enable_thinking":true'*|*"\"enable_thinking\":true"*)
+        label="thinking on"
+        ;;
+      *)
+        label="custom kwargs"
+        ;;
+    esac
+  fi
+  if [[ -n "${REASONING_PARSER:-}" ]]; then
+    label+=" / parser=$REASONING_PARSER"
+  fi
+  printf '%s\n' "$label"
+}
+
+reasoning_parser_is_disabled() {
+  case "${REASONING_PARSER:-}" in
+    off|none|disabled|disable)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+default_qwen_reasoning_parser_applies() {
+  local model_dir_l served_l profile_l
+
+  [[ "${MODEL_FAMILY:-}" == qwen* ]] || return 1
+
+  model_dir_l=${MODEL_DIR,,}
+  served_l=${SERVED_NAME,,}
+  profile_l=${PROFILE:-}
+  profile_l=${profile_l,,}
+  case "${MODEL_FAMILY:-}" in
+    qwen35|qwen35moe|qwen4)
+      return 0
+      ;;
+  esac
+  case "$profile_l" in
+    */qwen38-27b/*|*/qwen27b/*|*/qwen36-35b/*|*/qwen35b/*)
+      return 0
+      ;;
+  esac
+  case "$model_dir_l $served_l" in
+    *qwen3*|*qwen-3*|*qwen_3*|*qwopus3*|*qwen36*)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+apply_family_reasoning_defaults() {
+  # Qwen3/Qwen3.5 tokenizer configs do not always advertise the parser.
+  # Keep request thinking defaults template-driven, but make response parsing
+  # explicit so thinking text is not returned as normal content.
+  if config_key_has_explicit_value REASONING_PARSER; then
+    return 0
+  fi
+  if reasoning_parser_is_disabled; then
+    return 0
+  fi
+  if [[ "$MODEL_FAMILY" == qwen4_moe ]]; then
+    REASONING_PARSER=qwen4
+  elif default_qwen_reasoning_parser_applies; then
+    [[ "${REASONING_PARSER:-}" != qwen4 ]] || REASONING_PARSER=""
+    REASONING_PARSER=${REASONING_PARSER:-qwen3}
+  elif [[ "$MODEL_FAMILY" == inkling2 ]]; then
+    REASONING_PARSER=inkling
+  elif [[ "$MODEL_FAMILY" == deepseek_v41 ]]; then
+    REASONING_PARSER=deepseek_v41
+  elif [[ "${REASONING_PARSER:-}" == qwen3 || "${REASONING_PARSER:-}" == inkling ||
+          "${REASONING_PARSER:-}" == deepseek_v41 || "${REASONING_PARSER:-}" == qwen4 ]]; then
+    REASONING_PARSER=""
+  fi
+}
+
+apply_prefix_cache_defaults() {
+  ENABLE_PREFIX_CACHING=$(normalize_bool "${ENABLE_PREFIX_CACHING:-1}")
+  ENABLE_PROMPT_TOKENS_DETAILS=$(normalize_bool "${ENABLE_PROMPT_TOKENS_DETAILS:-1}")
+  if [[ -n "${DISABLE_PREFIX_CACHING:-}" ]]; then
+    DISABLE_PREFIX_CACHING=$(normalize_bool "$DISABLE_PREFIX_CACHING")
+  fi
+
+  if [[ "${DISABLE_PREFIX_CACHING:-0}" == "1" ]]; then
+    ENABLE_PREFIX_CACHING=0
+    return 0
+  fi
+
+  if config_key_has_explicit_value MAMBA_CACHE_MODE; then
+    return 0
+  fi
+
+  if [[ "$(current_prefix_cache_label)" == enabled && "$MODEL_FAMILY" == qwen* ]]; then
+    MAMBA_CACHE_MODE=${MAMBA_CACHE_MODE:-align}
+  elif [[ "${MAMBA_CACHE_MODE:-}" == "align" ]]; then
+    # align is only injected as the Qwen prefix-cache default. Clear it when
+    # the current route no longer uses that default to avoid stale state bleed.
+    MAMBA_CACHE_MODE=""
+  fi
+}
+
+normalize_mm_image_limit() {
+  local value=${1:-64}
+  [[ "$value" =~ ^[1-9][0-9]*$ ]] || {
+    echo "ERROR: MM_IMAGE_LIMIT must be a positive integer." >&2
+    return 1
+  }
+  printf '%s\n' "$value"
+}
+
+normalize_message_type_defaults() {
+  if config_key_has_explicit_value MESSAGE_TYPE; then
+    MESSAGE_TYPE=${MESSAGE_TYPE:-text-only}
+  elif [[ "${MESSAGE_TYPE:-}" == "text+image" || -n "${MM_LIMIT_JSON:-}" || "${LANGUAGE_MODEL_ONLY:-1}" == "0" ]]; then
+    MESSAGE_TYPE=text+image
+  else
+    MESSAGE_TYPE=text-only
+  fi
+
+  if [[ "$MESSAGE_TYPE" == "text+image" ]]; then
+    if ! config_key_has_explicit_value MM_LIMIT_JSON; then
+      # Migrate the old generated one-image state value. Non-default JSON is
+      # retained as the advanced override unless the user explicitly changes it.
+      if [[ -z "${MM_LIMIT_JSON:-}" ||
+            "${MM_LIMIT_JSON:-}" == '{"image":1,"video":0,"audio":0}' ]]; then
+        MM_IMAGE_LIMIT=$(normalize_mm_image_limit "${MM_IMAGE_LIMIT:-64}") || return 1
+        MM_LIMIT_JSON=$(printf '{"image":%s,"video":0,"audio":0}' "$MM_IMAGE_LIMIT")
+      fi
+    fi
+    if ! config_key_has_explicit_value LANGUAGE_MODEL_ONLY; then
+      LANGUAGE_MODEL_ONLY=0
+    fi
+    if ! config_key_has_explicit_value SKIP_MM_PROFILING; then
+      SKIP_MM_PROFILING=$(normalize_bool "${SKIP_MM_PROFILING:-0}")
+    fi
+  else
+    if ! config_key_has_explicit_value MM_LIMIT_JSON; then
+      MM_LIMIT_JSON=""
+    fi
+    if ! config_key_has_explicit_value MM_IMAGE_LIMIT; then
+      MM_IMAGE_LIMIT=""
+    fi
+    if ! config_key_has_explicit_value LANGUAGE_MODEL_ONLY; then
+      LANGUAGE_MODEL_ONLY=1
+    fi
+    if ! config_key_has_explicit_value SKIP_MM_PROFILING; then
+      SKIP_MM_PROFILING=1
+    fi
+  fi
+}
+
+current_tool_calling_label() {
+  local label plugin_label
+
+  if [[ "${ENABLE_AUTO_TOOL_CHOICE:-0}" == "1" ]]; then
+    label="auto"
+    if [[ -n "${TOOL_CALL_PARSER:-}" ]]; then
+      label+=" / parser=$TOOL_CALL_PARSER"
+    else
+      label+=" / parser=<unset>"
+    fi
+  else
+    label="off"
+    if [[ -n "${TOOL_CALL_PARSER:-}" ]]; then
+      label+=" / parser=$TOOL_CALL_PARSER"
+    fi
+  fi
+
+  if [[ -n "${TOOL_PARSER_PLUGIN:-}" ]]; then
+    plugin_label=${TOOL_PARSER_PLUGIN##*/}
+    label+=" / plugin=$plugin_label"
+  fi
+
+  printf '%s\n' "$label"
+}
+
+current_prefix_cache_label() {
+  if [[ "$(normalize_bool "${DISABLE_PREFIX_CACHING:-0}")" == 1 ]]; then
+    printf 'disabled'
+  elif [[ "${MODEL_VARIANT:-}" == flash-next-* || "${MODEL_FAMILY:-}" == deepseek_v41 ]]; then
+    # Keep these memory-sensitive routes opt-in. The menu records an
+    # explicit zero for DISABLE_PREFIX_CACHING when the user enables it.
+    if [[ "$(normalize_bool "${ENABLE_PREFIX_CACHING:-1}")" == 1 ]] &&
+       { [[ -n "${DISABLE_PREFIX_CACHING:-}" ]] || config_key_has_explicit_value ENABLE_PREFIX_CACHING; }; then
+      printf 'enabled'
+    else
+      printf 'disabled'
+    fi
+  elif [[ "$(normalize_bool "${ENABLE_PREFIX_CACHING:-1}")" == 1 ]]; then
+    printf 'enabled'
+  else
+    printf 'auto'
+  fi
+}
+
+validate_disk_kv_cache_config() {
+  [[ -n "${KV_DISK_CACHE_DIR:-}" ]] || return 0
+  if [[ "$KV_DISK_CACHE_DIR" != /* ]]; then
+    echo "ERROR: KV_DISK_CACHE_DIR must be an absolute path." >&2
+    return 1
+  fi
+  if [[ ! "${KV_DISK_CPU_BYTES:-}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: KV_DISK_CPU_BYTES must be a positive byte count." >&2
+    return 1
+  fi
+  if [[ "${MODEL_FAMILY:-}" == deepseek_v41 || -n "${FLASH_NEXT_ROUTE:-}" ||
+        "$(current_prefix_cache_label)" != enabled ]]; then
+    echo "ERROR: Disk KV cache requires prefix caching to be enabled." >&2
+    return 1
+  fi
+  if [[ "${PYTHONHASHSEED:-0}" != "0" ]]; then
+    echo "ERROR: Disk KV cache requires PYTHONHASHSEED=0 across restarts." >&2
+    return 1
+  fi
+}
+
+disk_kv_transfer_config() {
+  if [[ -z "${DISK_KV_CHECKPOINT_FINGERPRINT:-}" ]]; then
+    echo "ERROR: Disk KV cache checkpoint fingerprint is missing." >&2
+    return 1
+  fi
+  python3 - "$KV_DISK_CACHE_DIR" "$KV_DISK_CPU_BYTES" "$DISK_KV_CHECKPOINT_FINGERPRINT" <<'PY'
+import json
+import os
+import sys
+
+root_dir, cpu_bytes, fingerprint = sys.argv[1:]
+print(json.dumps({
+    "kv_connector": "OffloadingConnector",
+    "kv_role": "kv_both",
+    "kv_connector_extra_config": {
+        "cpu_bytes_to_use": int(cpu_bytes),
+        "spec_name": "TieringOffloadingSpec",
+        "secondary_tiers": [{
+            "type": "fs",
+            "root_dir": os.path.join(root_dir, f"checkpoint-{fingerprint}"),
+        }],
+    },
+}, separators=(",", ":")))
+PY
+}
+
+prepare_disk_kv_checkpoint_fingerprint() {
+  DISK_KV_CHECKPOINT_FINGERPRINT=""
+  [[ -n "${KV_DISK_CACHE_DIR:-}" ]] || return 0
+
+  local method draft_checkpoint=""
+  method=$(effective_speculative_method)
+  if [[ "$method" != none && "$method" != mtp && -n "$method" ]]; then
+    draft_checkpoint=$(effective_speculative_model)
+  fi
+  DISK_KV_CHECKPOINT_FINGERPRINT=$(
+    python3 "$PROJECT_ROOT/tools/checkpoint_fingerprint.py" \
+      "$MODEL_DIR" "$draft_checkpoint"
+  ) || return 1
+}
+
+current_tq_diagnostics_label() {
+  if [[ "${KV_CACHE_DTYPE:-}" != turboquant_* ]]; then
+    printf 'n/a'
+    return 0
+  fi
+  printf 'FORCE_DECODE_SDPA=%s, FORCE_CONTINUATION_SDPA=%s, MAX_KV_SPLITS=%s, K8V4_FP8_FORMAT=%s' \
+    "${VLLM_TURBOQUANT_FORCE_DECODE_SDPA:-0}" \
+    "${VLLM_TURBOQUANT_FORCE_CONTINUATION_SDPA:-0}" \
+    "${VLLM_TURBOQUANT_MAX_KV_SPLITS:-auto}" \
+    "${VLLM_TURBOQUANT_K8V4_FP8_FORMAT:-auto}"
+}
+
+gpu_device_count() {
+  local devices=${1:-}
+  local count=0 part
+  devices=${devices// /}
+  [[ -n "$devices" ]] || {
+    echo 0
+    return 0
+  }
+  IFS=',' read -r -a parts <<< "$devices"
+  for part in "${parts[@]}"; do
+    [[ -n "$part" ]] && count=$((count + 1))
+  done
+  echo "$count"
+}
+
+gpu_devices_to_indices() {
+  local devices=$1
+  local token line gpu_index gpu_uuid matched resolved=""
+  local -a parts=() mappings=()
+
+  command -v nvidia-smi >/dev/null 2>&1 || return 1
+  mapfile -t mappings < <(
+    nvidia-smi --query-gpu=index,uuid --format=csv,noheader 2>/dev/null
+  )
+  ((${#mappings[@]} > 0)) || return 1
+
+  IFS=',' read -r -a parts <<< "$devices"
+  ((${#parts[@]} > 0)) || return 1
+  for token in "${parts[@]}"; do
+    token=${token//[[:space:]]/}
+    [[ -n "$token" ]] || return 1
+    matched=""
+    for line in "${mappings[@]}"; do
+      gpu_index=${line%%,*}
+      gpu_uuid=${line#*,}
+      gpu_index=${gpu_index//[[:space:]]/}
+      gpu_uuid=${gpu_uuid//[[:space:]]/}
+      if [[ "$token" == "$gpu_index" || "$token" == "$gpu_uuid" ]]; then
+        matched=$gpu_index
+        break
+      fi
+    done
+    [[ -n "$matched" ]] || return 1
+    [[ ",$resolved," != *",$matched,"* ]] || return 1
+    if [[ -n "$resolved" ]]; then
+      resolved+=",$matched"
+    else
+      resolved=$matched
+    fi
+  done
+  printf '%s\n' "$resolved"
+}
+
+gpu_device_order_matches_selection() {
+  local selected=$1
+  local ordered=$2
+
+  python3 - "$selected" "$ordered" <<'PY'
+import sys
+
+
+def parse(value: str) -> list[str]:
+    parts = [part.strip() for part in value.split(",") if part.strip()]
+    if not parts or any(not part.isdigit() for part in parts):
+        raise ValueError
+    return parts
+
+
+try:
+    selected = parse(sys.argv[1])
+    ordered = parse(sys.argv[2])
+except ValueError:
+    raise SystemExit(1)
+
+if len(ordered) != len(set(ordered)) or sorted(selected) != sorted(ordered):
+    raise SystemExit(1)
+PY
+}
+
+format_tp_rank_groups() {
+  local devices=${1:-}
+  local tp_size=${2:-1}
+  local -a parts=()
+  local index group_index=0 pp_count group="" output=""
+
+  [[ "$tp_size" =~ ^[1-9][0-9]*$ ]] || return 1
+  IFS=',' read -r -a parts <<< "${devices// /}"
+  ((${#parts[@]} > 0 && ${#parts[@]} % tp_size == 0)) || return 1
+  pp_count=$((${#parts[@]} / tp_size))
+
+  for index in "${!parts[@]}"; do
+    if [[ -n "$group" ]]; then
+      group+=",${parts[$index]}"
+    else
+      group=${parts[$index]}
+    fi
+    if (( (index + 1) % tp_size == 0 )); then
+      [[ -n "$output" ]] && output+="  "
+      if (( pp_count > 1 )); then
+        output+="PP${group_index}(TP${tp_size})=[$group]"
+      else
+        output+="TP0=[$group]"
+      fi
+      group=""
+      ((group_index += 1))
+    fi
+  done
+  printf '%s\n' "$output"
+}
+
+recommend_gpu_rank_order() {
+  local devices=$1
+  local tp_size=$2
+  local pp_size=$3
+  local helper="$MANAGER_ROOT/tools/recommend_gpu_topology.py"
+
+  [[ -f "$helper" ]] || return 1
+  python3 "$helper" --devices "$devices" --tp-size "$tp_size" --pp-size "$pp_size"
+}
+
+model_history_file() {
+  case "$1" in
+    target|draft) printf '%s/model-%s-history\n' "$LOG_DIR" "$1" ;;
+    *) return 1 ;;
+  esac
+}
+
+record_model_history() {
+  local kind=$1 path=$2 file tmp entry existing duplicate count=0
+  local -a kept=()
+  [[ -d "$path" && "$path" != *$'\n'* ]] || path=""
+  file=$(model_history_file "$kind") || return 1
+  [[ -n "$path" || -f "$file" ]] || return 0
+  mkdir -p "$LOG_DIR"
+  tmp=$(mktemp "${file}.XXXXXX") || return 1
+  if [[ -n "$path" ]]; then
+    printf '%s\n' "$path" > "$tmp"
+    kept+=("$path")
+    count=1
+  fi
+  if [[ -f "$file" ]]; then
+    while IFS= read -r entry && (( count < MODEL_HISTORY_LIMIT )); do
+      [[ -n "$entry" && "$entry" != *$'\n'* && -d "$entry" ]] || continue
+      duplicate=0
+      for existing in "${kept[@]}"; do
+        [[ "$entry" == "$existing" ]] && { duplicate=1; break; }
+      done
+      (( duplicate == 0 )) || continue
+      printf '%s\n' "$entry" >> "$tmp"
+      kept+=("$entry")
+      count=$((count + 1))
+    done < "$file"
+  fi
+  mv -f -- "$tmp" "$file"
+}
+
+select_model_path() {
+  local kind=$1 label=$2 default=${3:-} required=$4
+  local file entry selected
+  local -a choices=("Enter another path")
+  record_model_history "$kind" "$default" || true
+  file=$(model_history_file "$kind") || return 1
+  if [[ -f "$file" ]]; then
+    while IFS= read -r entry; do
+      [[ -n "$entry" && -d "$entry" ]] && choices+=("$entry")
+    done < "$file"
+  fi
+  if ((${#choices[@]} > 1)); then
+    [[ "$required" == 0 ]] && choices+=("Clear draft model")
+    selected=$(menu_select "$label (recent directories)" "${default:-Enter another path}" "${choices[@]}") || return 1
+    case "$selected" in
+      "Clear draft model") printf '\n'; return 0 ;;
+      "Enter another path") ;;
+      *) record_model_history "$kind" "$selected" || true; printf '%s\n' "$selected"; return 0 ;;
+    esac
+  fi
+  case "$required" in
+    1) selected=$(prompt_required_dir "$label" "$default") || return 1 ;;
+    2)
+      while true; do
+        selected=$(prompt_default "$label" "$default") || return 1
+        [[ -n "$selected" ]] && break
+        is_tty || return 1
+        echo "Draft model path or repository is required." >/dev/tty
+      done
+      ;;
+    *) selected=$(prompt_optional "$label" "$default") || return 1 ;;
+  esac
+  record_model_history "$kind" "$selected" || true
+  printf '%s\n' "$selected"
+}
+
+select_tp_pp_layout() {
+  local devices=$1
+  local count tp pp option selected default=""
+  local -a options=()
+
+  count=$(gpu_device_count "$devices")
+  (( count > 0 )) || return 1
+  for ((tp = 1; tp <= count; tp++)); do
+    (( count % tp == 0 )) || continue
+    pp=$((count / tp))
+    option="TP${tp} x PP${pp}"
+    options+=("$option")
+    if [[ "${TP_SIZE:-}" == "$tp" && "${PP_SIZE:-1}" == "$pp" ]]; then
+      default=$option
+    fi
+  done
+  default=${default:-"TP${count} x PP1"}
+  selected=$(menu_select "TP / PP layout" "$default" "${options[@]}") || return 1
+  [[ "$selected" =~ ^TP([0-9]+)[[:space:]]x[[:space:]]PP([0-9]+)$ ]] || return 1
+
+  tp=${BASH_REMATCH[1]}
+  pp=${BASH_REMATCH[2]}
+  TP_SIZE=$tp
+  PP_SIZE=$pp
+}
+
+confirm_gpu_rank_order() {
+  local selected_devices=$1
+  local recommendation recommended_devices topology_summary answer
+
+  recommended_devices=$selected_devices
+  topology_summary="Topology probe unavailable; preserving the selected order."
+  if recommendation=$(recommend_gpu_rank_order "$selected_devices" "$TP_SIZE" "$PP_SIZE" 2>&1); then
+    recommended_devices=$(json_config_field "$recommendation" ordered_devices 2>/dev/null || true)
+    topology_summary=$(json_config_field "$recommendation" summary 2>/dev/null || true)
+    if ! gpu_device_order_matches_selection "$selected_devices" "$recommended_devices"; then
+      recommended_devices=$selected_devices
+      topology_summary="Topology recommendation was invalid; preserving the selected order."
+    fi
+  elif [[ -n "$recommendation" ]]; then
+    topology_summary="${recommendation//$'\n'/ }; preserving the selected order."
+  fi
+
+  if ! is_tty; then
+    GPU_DEVICES=$recommended_devices
+    return 0
+  fi
+
+  while true; do
+    if is_tty; then
+      clear >/dev/tty
+      {
+        banner
+        echo "GPU rank recommendation"
+        echo
+        echo "Selected GPUs:    $selected_devices"
+        echo "Parallel layout:  TP${TP_SIZE} x PP${PP_SIZE}"
+        echo "Recommended rank: $recommended_devices"
+        echo
+        printf '%s\n' "$topology_summary"
+        echo
+        echo "Press Enter to accept the recommendation, or type a comma-separated"
+        echo "rank order using exactly the selected GPUs. Esc cancels."
+        echo
+      } >/dev/tty
+    fi
+
+    answer=$(read_line_with_esc "Rank order [$recommended_devices]: ") || return 1
+    answer=${answer:-$recommended_devices}
+    if gpu_device_order_matches_selection "$selected_devices" "$answer"; then
+      GPU_DEVICES=${answer// /}
+      return 0
+    fi
+    echo "Rank order must contain every selected GPU exactly once." >/dev/tty
+    sleep 1
+  done
+}
+
+configure_gpu_parallel_layout() {
+  local selected_devices=$1
+  select_tp_pp_layout "$selected_devices" || return 1
+  confirm_gpu_rank_order "$selected_devices" || return 1
+}
+
+list_nvidia_gpus() {
+  command -v nvidia-smi >/dev/null 2>&1 || return 1
+  nvidia-smi --query-gpu=index,name --format=csv,noheader 2>/dev/null |
+    awk -F, '
+      {
+        idx = $1
+        name = substr($0, index($0, ",") + 1)
+        gsub(/^[ \t]+|[ \t]+$/, "", idx)
+        gsub(/^[ \t]+|[ \t]+$/, "", name)
+        if (idx != "" && name != "") {
+          print idx "\t" name
+        }
+      }
+    '
+}
+
+warn_display_gpu_occupancy() {
+  local devices=${GPU_DEVICES:-}
+  local device pids pid comm args found=0
+
+  command -v fuser >/dev/null 2>&1 || return 0
+  devices=${devices// /}
+  [[ -n "$devices" ]] || return 0
+
+  IFS=',' read -r -a parts <<< "$devices"
+  for device in "${parts[@]}"; do
+    [[ "$device" =~ ^[0-9]+$ && -e "/dev/nvidia${device}" ]] || continue
+    pids=$(fuser "/dev/nvidia${device}" 2>/dev/null || true)
+    [[ -n "$pids" ]] || continue
+    for pid in $pids; do
+      [[ "$pid" =~ ^[0-9]+$ ]] || continue
+      comm=$(ps -p "$pid" -o comm= 2>/dev/null || true)
+      args=$(ps -p "$pid" -o args= 2>/dev/null || true)
+      case "$comm $args" in
+        *Xorg*|*Xwayland*|*gnome-shell*|*kwin*|*plasmashell*|*Hyprland*|*sway*|*gdm*|*sddm*|*lightdm*)
+          if (( found == 0 )); then
+            echo
+            echo "Display GPU warning"
+            echo "  A desktop/display process is using one of the selected compute GPUs."
+            echo "  This reduces available VRAM and can lower the maximum stable context."
+            echo "  Prefer an iGPU or a non-compute display GPU for large-context profiles."
+            found=1
+          fi
+          printf '  GPU %s: pid=%s %s\n' "$device" "$pid" "${comm:-unknown}"
+          ;;
+      esac
+    done
+  done
+}
+
+profile_summary() {
+  local profile_file=$1
+  [[ -f "$profile_file" ]] || return 0
+
+  local keys=(
+    SERVED_NAME
+    MODE
+    MODEL_FAMILY
+    MODEL_VARIANT
+    TP_SIZE
+    PP_SIZE
+    QUANTIZATION
+    KV_CACHE_DTYPE
+    KV_CACHE_MIB
+    VLLM_KV_CACHE_LAYOUT
+    DECODE_CONTEXT_PARALLEL_SIZE
+    MAX_MODEL_LEN
+    GPU_UTIL
+    MAX_BATCHED_TOKENS
+    MAX_NUM_SEQS
+    NO_ASYNC_SCHEDULING
+    MTP_K
+    SPECULATIVE_METHOD
+    SPECULATIVE_MODEL
+  SPECULATIVE_TOKENS
+  SPECULATIVE_DRAFT_SAMPLE_METHOD
+  SPECULATIVE_DRAFT_TP_SIZE
+  SPECULATIVE_MAX_MODEL_LEN
+  SPECULATIVE_ATTENTION_BACKEND
+  SPECULATIVE_KV_CACHE_DTYPE
+  SPECULATIVE_DISABLE_PADDED_DRAFTER_BATCH
+    SPECULATIVE_USE_LOCAL_ARGMAX_REDUCTION
+    VLLM_ALLOW_LONG_MAX_MODEL_LEN
+    CUSTOM_ALL_REDUCE_MODE
+    MM_LIMIT_JSON
+    MM_IMAGE_LIMIT
+    MM_PROCESSOR_KWARGS
+    HF_OVERRIDES_JSON
+  )
+
+  local key value
+  for key in "${keys[@]}"; do
+    value=$(read_profile_value "$profile_file" "$key")
+    [[ -n "$value" ]] || value="-"
+    printf '  %-22s %s\n' "$key" "$value"
+  done
+}
+
+render_menu_select_option_at_cursor() {
+  local option_idx=$1
+  local selected_idx=$2
+
+  printf '\r\033[2K'
+  if (( option_idx == selected_idx )); then
+    printf ' > %d. %s' "$((option_idx + 1))" "${options[$option_idx]}"
+  else
+    printf '   %d. %s' "$((option_idx + 1))" "${options[$option_idx]}"
+  fi
+}
+
+menu_select_supports_in_place_update() {
+  terminal_supports_in_place_update
+}
+
+read_escape_sequence() {
+  local first second
+  IFS= read -rsn1 -t 0.3 first </dev/tty || return 1
+  [[ "$first" == '[' || "$first" == 'O' ]] || return 1
+  IFS= read -rsn1 -t 0.3 second </dev/tty || return 1
+  printf '%s%s\n' "$first" "$second"
+}
+
+update_menu_select_selection() {
+  local previous=$1
+  local current=$2
+  local previous_line=${menu_option_lines[$previous]:-}
+  local current_line=${menu_option_lines[$current]:-}
+  local offset
+
+  [[ "$previous_line" =~ ^[0-9]+$ ]] || return 1
+  [[ "$current_line" =~ ^[0-9]+$ ]] || return 1
+  [[ "${menu_prompt_line:-}" =~ ^[0-9]+$ ]] || return 1
+
+  offset=$((menu_prompt_line - previous_line))
+  printf '\033[%sA' "$offset" >/dev/tty
+  render_menu_select_option_at_cursor "$previous" -1 >/dev/tty
+
+  offset=$((current_line - previous_line))
+  if (( offset > 0 )); then
+    printf '\033[%sB' "$offset" >/dev/tty
+  elif (( offset < 0 )); then
+    printf '\033[%sA' "$((-offset))" >/dev/tty
+  fi
+  render_menu_select_option_at_cursor "$current" "$current" >/dev/tty
+
+  offset=$((menu_prompt_line - current_line))
+  printf '\033[%sB\r\033[2KSelect [1-%s]: ' "$offset" "$count" >/dev/tty
+}
+
+render_menu_select() {
+  local current=$1
+
+  clear >/dev/tty 2>/dev/null || true
+  banner >/dev/tty
+  printf '%s\n\n' "$title" >/dev/tty
+  menu_rendered_lines=0
+  for i in "${!options[@]}"; do
+    menu_option_lines[$i]=$menu_rendered_lines
+    if (( i == current )); then
+      printf ' > %d. %s\n' "$((i + 1))" "${options[$i]}" >/dev/tty
+    else
+      printf '   %d. %s\n' "$((i + 1))" "${options[$i]}" >/dev/tty
+    fi
+    menu_rendered_lines=$((menu_rendered_lines + 1))
+  done
+  printf '\n' >/dev/tty
+  menu_rendered_lines=$((menu_rendered_lines + 1))
+  if (( count >= 10 )); then
+    printf '%s\n' "Use Up/Down, Enter to select. Number keys select directly. Esc returns." >/dev/tty
+    menu_rendered_lines=$((menu_rendered_lines + 1))
+    if [[ -n "$number_buffer" ]]; then
+      printf 'Input: %s\n' "$number_buffer" >/dev/tty
+      menu_rendered_lines=$((menu_rendered_lines + 1))
+    fi
+  else
+    printf '%s\n' "Press a number to select, Enter for the highlighted item." >/dev/tty
+    menu_rendered_lines=$((menu_rendered_lines + 1))
+  fi
+  menu_prompt_line=$menu_rendered_lines
+}
+
+menu_select() {
+  local title=$1
+  local default=$2
+  shift
+  shift
+  local options=("$@")
+  local count=${#options[@]}
+  local idx=0
+  local key next_key answer answer_rest selected_index number_buffer=""
+  local previous_idx redraw_menu=1 menu_rendered_lines menu_prompt_line
+  local -A menu_option_lines=()
+
+  (( count > 0 )) || return 1
+  for i in "${!options[@]}"; do
+    if [[ "${options[$i]}" == "$default" ]]; then
+      idx=$i
+      break
+    fi
+  done
+
+  if ! is_tty; then
+    printf '%s\n' "${options[$idx]}"
+    return 0
+  fi
+
+  while true; do
+    if (( redraw_menu )); then
+      render_menu_select "$idx"
+      printf 'Select [1-%s]: ' "$count" >/dev/tty
+      redraw_menu=0
+    fi
+
+    if (( count >= 10 )); then
+      IFS= read -rsn1 key </dev/tty || true
+      if [[ "$key" == $'\x04' ]]; then
+        printf '\n' >/dev/tty
+        return 1
+      fi
+
+      if [[ -z "$key" ]]; then
+        printf '\n' >/dev/tty
+        if [[ -n "$number_buffer" ]]; then
+          if [[ "$number_buffer" =~ ^[0-9]+$ ]] && (( number_buffer >= 1 && number_buffer <= count )); then
+            printf '%s\n' "${options[$((number_buffer - 1))]}"
+            return 0
+          fi
+          echo "Please enter a listed number." >&2
+          number_buffer=""
+          sleep 1
+          redraw_menu=1
+          continue
+        fi
+        printf '%s\n' "${options[$idx]}"
+        return 0
+      fi
+
+      if [[ "$key" == $'\x1b' ]]; then
+        key=$(read_escape_sequence) || key=""
+        if [[ -z "$key" ]]; then
+          printf '\n' >/dev/tty
+          return 1
+        fi
+        previous_idx=$idx
+        case "$key" in
+          "[A"|"OA") idx=$(((idx + count - 1) % count)) ;;
+          "[B"|"OB") idx=$(((idx + 1) % count)) ;;
+        esac
+        if (( idx != previous_idx )); then
+          if menu_select_supports_in_place_update; then
+            update_menu_select_selection "$previous_idx" "$idx" || {
+              printf '\n' >/dev/tty
+              redraw_menu=1
+            }
+          else
+            printf '\n' >/dev/tty
+            redraw_menu=1
+          fi
+        fi
+        continue
+      fi
+
+      printf '\n' >/dev/tty
+      if [[ "$key" =~ ^[0-9]$ ]]; then
+        number_buffer+="$key"
+        if [[ "$number_buffer" =~ ^[0-9]+$ ]] \
+          && (( 10#$number_buffer >= 1 && 10#$number_buffer <= count )); then
+          if menu_index_prefix_exists "$number_buffer" "$count"; then
+            next_key=""
+            read -rsn1 -t "$MENU_DIGIT_TIMEOUT" next_key </dev/tty || true
+            if [[ "$next_key" =~ ^[0-9]$ ]]; then
+              number_buffer+="$next_key"
+            elif [[ -z "$next_key" ]]; then
+              printf '%s\n' "${options[$((10#$number_buffer - 1))]}"
+              return 0
+            fi
+          fi
+          if [[ "$number_buffer" =~ ^[0-9]+$ ]] \
+            && (( 10#$number_buffer >= 1 && 10#$number_buffer <= count )) \
+            && ! menu_index_prefix_exists "$number_buffer" "$count"; then
+            printf '%s\n' "${options[$((10#$number_buffer - 1))]}"
+            return 0
+          fi
+        fi
+        if ! menu_index_prefix_exists "$number_buffer" "$count"; then
+          echo "Please enter a listed number." >&2
+          number_buffer=""
+          sleep 1
+        fi
+        redraw_menu=1
+        continue
+      fi
+
+      if [[ "$key" == $'\x7f' || "$key" == $'\b' ]]; then
+        number_buffer=${number_buffer%?}
+        redraw_menu=1
+        continue
+      fi
+
+      answer="$number_buffer$key"
+      number_buffer=""
+      read -r -t 0.5 answer_rest </dev/tty || answer_rest=""
+      answer="${answer}${answer_rest}"
+      for i in "${!options[@]}"; do
+        if [[ "${answer,,}" == "${options[$i],,}" ]]; then
+          printf '%s\n' "${options[$i]}"
+          return 0
+        fi
+      done
+
+      echo "Please enter a listed number." >&2
+      sleep 1
+      redraw_menu=1
+      continue
+    fi
+
+    IFS= read -rsn1 key </dev/tty || true
+    if [[ "$key" == $'\x04' ]]; then
+      printf '\n' >/dev/tty
+      return 1
+    fi
+
+    if [[ -z "$key" ]]; then
+      printf '\n' >/dev/tty
+      printf '%s\n' "${options[$idx]}"
+      return 0
+    fi
+
+    if [[ "$key" == $'\x1b' ]]; then
+      key=$(read_escape_sequence) || key=""
+      if [[ -z "$key" ]]; then
+        printf '\n' >/dev/tty
+        return 1
+      fi
+      previous_idx=$idx
+      case "$key" in
+        "[A"|"OA") idx=$(((idx + count - 1) % count)) ;;
+        "[B"|"OB") idx=$(((idx + 1) % count)) ;;
+      esac
+      if (( idx != previous_idx )); then
+        if menu_select_supports_in_place_update; then
+          update_menu_select_selection "$previous_idx" "$idx" || {
+            printf '\n' >/dev/tty
+            redraw_menu=1
+          }
+        else
+          printf '\n' >/dev/tty
+          redraw_menu=1
+        fi
+      fi
+      continue
+    fi
+
+    printf '\n' >/dev/tty
+    if [[ "$key" =~ ^[0-9]$ ]]; then
+      selected_index="$key"
+      if (( count >= 10 && key == 1 )); then
+        read -rsn1 -t "$MENU_DIGIT_TIMEOUT" answer </dev/tty || true
+        if [[ "$answer" =~ ^[0-9]$ ]]; then
+          selected_index="${key}${answer}"
+        fi
+      fi
+      if (( selected_index >= 1 && selected_index <= count )); then
+        printf '%s\n' "${options[$((selected_index - 1))]}"
+        return 0
+      fi
+      echo "Please press a listed number." >&2
+      sleep 1
+      redraw_menu=1
+      continue
+    fi
+
+    answer="$key"
+    read -r -t 0.5 answer_rest </dev/tty || answer_rest=""
+    answer="${answer}${answer_rest}"
+    for i in "${!options[@]}"; do
+      if [[ "${answer,,}" == "${options[$i],,}" ]]; then
+        printf '%s\n' "${options[$i]}"
+        return 0
+      fi
+    done
+    echo "Please press a listed number." >&2
+    sleep 1
+    redraw_menu=1
+  done
+}
+
+menu_index_prefix_exists() {
+  local prefix=$1
+  local max=$2
+  local i
+
+  [[ "$prefix" =~ ^[0-9]+$ ]] || return 1
+  for ((i = 1; i <= max; i++)); do
+    [[ "$i" == "$prefix" ]] && continue
+    [[ "$i" == "$prefix"* ]] && return 0
+  done
+  return 1
+}
+
+read_menu_key() {
+  local max=$1
+  local key next selected_index
+
+  IFS= read -rsn1 key </dev/tty || return 1
+  printf '\n' >/dev/tty
+  [[ -n "$key" ]] || return 1
+  [[ "$key" == $'\x04' ]] && return 1
+  [[ "$key" == $'\x1b' ]] && return 1
+
+  if [[ "$key" =~ ^[0-9]$ ]]; then
+    selected_index="$key"
+    if (( max >= 10 && key == 1 )); then
+      read -rsn1 -t 0.25 next </dev/tty || true
+      if [[ "$next" =~ ^[0-9]$ ]]; then
+        selected_index="${key}${next}"
+      fi
+    fi
+    if (( selected_index >= 0 && selected_index <= max )); then
+      printf '%s\n' "$selected_index"
+      return 0
+    fi
+  fi
+
+  printf '%s\n' "$key"
+}
+
+read_line_with_esc() {
+  local prompt=$1
+  local key buffer=""
+
+  printf '%s' "$prompt" >/dev/tty
+  while true; do
+    IFS= read -rsn1 key </dev/tty || return 130
+    case "$key" in
+      $'\x1b'|$'\x04')
+        printf '\n' >/dev/tty
+        return 130
+        ;;
+      "")
+        printf '\n' >/dev/tty
+        printf '%s\n' "$buffer"
+        return 0
+        ;;
+      $'\x7f'|$'\b')
+        if [[ -n "$buffer" ]]; then
+          buffer=${buffer%?}
+          printf '\b \b' >/dev/tty
+        fi
+        ;;
+      *)
+        buffer+="$key"
+        printf '%s' "$key" >/dev/tty
+        ;;
+    esac
+  done
+}
+
+prompt_default() {
+  local label=$1
+  local default=$2
+  local answer
+
+  if ! is_tty; then
+    printf '%s\n' "$default"
+    return 0
+  fi
+
+  answer=$(read_line_with_esc "$label [$default] (Esc to cancel): ") || return 130
+  if [[ -z "$answer" ]]; then
+    printf '%s\n' "$default"
+  else
+    printf '%s\n' "$answer"
+  fi
+}
+
+prompt_required_dir() {
+  local label=$1
+  local default=$2
+  local answer path
+
+  while true; do
+    if [[ -n "$default" ]]; then
+      answer=$(read_line_with_esc "$label [$default] (Esc/q to cancel): ") || return 1
+    else
+      answer=$(read_line_with_esc "$label [required, Esc/q to cancel]: ") || return 1
+    fi
+    case "${answer,,}" in
+      q|quit|exit)
+        return 1
+        ;;
+    esac
+    [[ -z "$answer" && -n "$default" ]] && answer="$default"
+    [[ -z "$answer" ]] && return 1
+
+    path="$answer"
+    if [[ "$path" == "~" ]]; then
+      path="$HOME"
+    elif [[ "$path" == "~/"* ]]; then
+      path="$HOME/${path#~/}"
+    fi
+    if [[ -d "$path" ]]; then
+      printf '%s\n' "$path"
+      return 0
+    fi
+    echo "Directory does not exist: $path" >&2
+    default="$path"
+  done
+}
+
+prompt_checkpoint_dir() {
+  local default=$1
+  local answer path
+
+  if ! is_tty; then
+    printf '%s\n' "$default"
+    return 0
+  fi
+
+  while true; do
+    if [[ -n "$default" ]]; then
+      answer=$(read_line_with_esc "Checkpoint directory [$default] (Esc/q to quit): ") || return 1
+    else
+      answer=$(read_line_with_esc "Checkpoint directory [required, Esc/q to quit]: ") || return 1
+    fi
+
+    case "${answer,,}" in
+      q|quit|exit)
+        echo "Start cancelled." >&2
+        return 1
+        ;;
+    esac
+
+    if [[ -z "$answer" && -n "$default" ]]; then
+      answer="$default"
+    fi
+    if [[ -z "$answer" ]]; then
+      echo "No checkpoint directory selected. Start cancelled." >&2
+      return 1
+    fi
+
+    path="$answer"
+    if [[ "$path" == "~" ]]; then
+      path="$HOME"
+    elif [[ "$path" == "~/"* ]]; then
+      path="$HOME/${path#~/}"
+    fi
+
+    if [[ -d "$path" ]]; then
+      printf '%s\n' "$path"
+      return 0
+    fi
+
+    echo "Checkpoint directory does not exist: $path" >&2
+    default="$path"
+  done
+}
+
+prompt_choice() {
+  local title=$1
+  local current=$2
+  shift
+  shift
+  menu_select "$title" "$current" "$@"
+}
+
+prompt_segmented() {
+  local title=$1
+  local current=$2
+  shift
+  shift
+  local options=("$@")
+  local key answer answer_rest i option
+
+  while true; do
+    printf '%s:\n' "$title" >/dev/tty
+    for i in "${!options[@]}"; do
+      option=${options[$i]}
+      if [[ "$current" == "$option" ]]; then
+        printf '  %d. [x] %s\n' "$((i + 1))" "$option" >/dev/tty
+      else
+        printf '  %d. [ ] %s\n' "$((i + 1))" "$option" >/dev/tty
+      fi
+    done
+    printf 'Choose 1-%s, value, or Enter to keep: ' "${#options[@]}" >/dev/tty
+    IFS= read -rsn1 key </dev/tty || true
+    printf '\n' >/dev/tty
+    [[ "$key" == $'\x1b' || "$key" == $'\x04' ]] && return 1
+    case "${key,,}" in
+      "" )
+        printf '%s\n' "$current"
+        return 0
+        ;;
+    esac
+
+    if [[ "$key" =~ ^[0-9]$ ]] && (( key >= 1 && key <= ${#options[@]} )); then
+      printf '%s\n' "${options[$((key - 1))]}"
+      return 0
+    fi
+
+    if ((${#options[@]} == 2)); then
+      case "${key,,}" in
+        left|l)
+          printf '%s\n' "${options[0]}"
+          return 0
+          ;;
+        right|r)
+          printf '%s\n' "${options[1]}"
+          return 0
+          ;;
+      esac
+    fi
+
+    answer="$key"
+    read -r -t 0.5 answer_rest </dev/tty || answer_rest=""
+    answer="${answer}${answer_rest}"
+    for option in "${options[@]}"; do
+      if [[ "${answer,,}" == "${option,,}" ]]; then
+        printf '%s\n' "$option"
+        return 0
+      fi
+    done
+
+    echo "Please choose a listed number, value, or Enter." >&2
+  done
+}
+
+confirm_start() {
+  local answer
+
+  if ! is_tty; then
+    return 0
+  fi
+
+  while true; do
+    answer=$(read_line_with_esc "Start server now? [y/N]: ") || return 1
+    case "$answer" in
+      y|Y)
+        return 0
+        ;;
+      n|N|"")
+        echo "Start cancelled."
+        return 1
+        ;;
+      *)
+        echo "Please type y to start or n to exit."
+        ;;
+    esac
+  done
+}
+
+show_help() {
+  if is_tty; then
+    clear >/dev/tty 2>/dev/null || true
+  fi
+  banner
+  cat <<'EOF'
+This is the vLLM 3090 + 2080 Ti Docker service manager.
+
+Main menu:
+  1. Model weights: choose the target checkpoint and optional DFlash draft.
+  2. Profile: choose a profile directory, apply .env route presets, select a
+     chat-template preset, and edit the filled runtime parameters.
+  3. GPU / TP / PP selection: choose target GPUs, select a valid TP x PP
+     layout, then accept or edit the topology-aware rank recommendation.
+  4. Launch mode: safe, normal, fast, or aggressive.
+  5. Port: default 8000.
+  6. Service scope: local only or local + LAN.
+  7. Help.
+  8. Start service: launch vLLM, wait for /health, run a small smoke request,
+     then print API URL, served model, PID file, and log file.
+  9. Stop service.
+  0. Exit.
+
+Profiles are optional. They are presets only; the current menu values are the
+actual launch configuration.
+
+Notes:
+  - safe mode: eager fallback. Use it only for diagnosis or conservative
+    fallback, not as the formal serving performance route.
+  - normal mode: non-eager conservative override for routes that should not
+    use full graph execution.
+  - fast mode: default production route with non-eager + full graph execution.
+    Published profile performance uses this mode.
+  - aggressive mode: more aggressive mode with the highest performance and
+    quality risk.
+  - Chat-template presets live under profiles/templates and are global launcher
+    settings, not route-profile fields.
+  - Model architecture is detected from config.json. Qwen profiles use qwen35,
+    qwen35moe, qwen4, or qwen4_moe so presets can be filtered by runtime architecture.
+  - Tool-calling defaults are global launcher settings. Enable automatic tool
+    choice only when a matching --tool-call-parser is selected. The launcher
+    enables strict tool-output constraints for automatic tool choice.
+  - thinking_token_budget is a per-request chat parameter in this vLLM runtime.
+  - text+image requires a checkpoint that actually supports vision inputs.
+  - text+image defaults to 64 images per prompt; set MM_IMAGE_LIMIT to change
+    that bound. MM_LIMIT_JSON remains the advanced override.
+  - Qwen Flash Next defaults to SSD direct reads. Qwen4 35B-A3B defaults to
+    auto placement, using RAM when at least 32 GiB stays available. Set
+    --ple-placement to auto, ram, or ssd.
+  - Experimental Flash Next GGUF supports --gguf-qsa-cpu-gib,
+    --gguf-qsa-gpu-mib, --gguf-expert-cpu-gib, and --gguf-expert-cache-slots.
+  - Non-interactive mode accepts launcher keys as --lower-kebab-case VALUE.
+  - Use --set KEY=VALUE for advanced envs such as VLLM_* or compiler paths.
+  - Use --unset KEY to clear inherited profile/env values and fall back to
+    launcher defaults; use --set KEY= to force an empty value when allowed.
+  - DFlash repo IDs auto-probe Hugging Face official vs mirror at launch.
+    Use HF_ENDPOINT or HF_DOWNLOAD_ROUTE_MODE=official|mirror to pin a route.
+  - Non-interactive precedence is CLI > ENV > PROFILE > default.
+  - --print-config prints the final launch summary and exits without starting.
+EOF
+  echo
+  pause_enter
+}
+
+show_profiles() {
+  if is_tty; then
+    clear >/dev/tty 2>/dev/null || true
+  fi
+  banner
+  echo "Profile presets:"
+  echo
+  local profile profile_file family variant mode kv context spec seqs
+  if [[ ! -d "$PROFILE_DIR" ]]; then
+    echo "No profile directory found: $PROFILE_DIR"
+    echo
+    pause_enter
+    return 0
+  fi
+  while IFS= read -r profile; do
+    [[ -n "$profile" ]] || continue
+    profile_file="$PROFILE_DIR/$profile"
+    family=$(read_profile_value "$profile_file" MODEL_FAMILY)
+    variant=$(read_profile_value "$profile_file" MODEL_VARIANT)
+    mode=$(read_profile_value "$profile_file" MODE)
+    kv=$(read_profile_value "$profile_file" KV_CACHE_DTYPE)
+    context=$(read_profile_value "$profile_file" MAX_MODEL_LEN)
+    spec=$(profile_speculative_label "$profile_file")
+    seqs=$(read_profile_value "$profile_file" MAX_NUM_SEQS)
+    printf '  %-62s mode=%-8s family=%-7s weight=%-6s kv=%-24s ctx=%-8s spec=%-14s seqs=%s\n' \
+      "$profile" "${mode:-launcher}" "${family:-auto}" "${variant:-auto}" "${kv:-fp16}" "${context:-auto}" "${spec:-off}" "${seqs:-1}"
+  done < <(list_profiles)
+  echo
+  pause_enter
+}
+
+current_scope_label() {
+  if [[ "${SERVICE_SCOPE:-local}" == "lan" ]]; then
+    echo "local + LAN"
+  else
+    echo "local only"
+  fi
+}
+
+current_profile_label() {
+  if [[ -n "${PROFILE:-}" ]]; then
+    echo "$PROFILE"
+  else
+    echo "none"
+  fi
+}
+
+detect_default_gpu_devices() {
+  local detected
+  detected=$(
+    list_nvidia_gpus 2>/dev/null |
+      awk -F'\t' '
+        BEGIN { sep = "" }
+        tolower($2) ~ /2080[[:space:]]*ti/ {
+          out = out sep $1
+          sep = ","
+          count++
+          if (count == 2) {
+            print out
+            exit
+          }
+        }
+      '
+  ) || true
+  if [[ -n "$detected" ]]; then
+    printf '%s\n' "$detected"
+  elif [[ -n "${CUDA_VISIBLE_DEVICES:-}" ]]; then
+    printf '%s\n' "$CUDA_VISIBLE_DEVICES"
+  else
+    printf '0,1\n'
+  fi
+}
+
+gpu_selected() {
+  local idx=$1
+  local devices=",${2// /},"
+  [[ "$devices" == *",$idx,"* ]]
+}
+
+render_gpu_selection_option_at_cursor() {
+  local option_idx=$1
+  local selected_idx=$2
+  local current_line=${rows[$option_idx]}
+  local gpu_idx=${current_line%%$'\t'*}
+  local gpu_name=${current_line#*$'\t'}
+  local mark
+
+  if gpu_selected "$gpu_idx" "$selected_devices"; then
+    mark="[x]"
+  else
+    mark="[ ]"
+  fi
+  printf '\r\033[2K'
+  if (( option_idx == selected_idx )); then
+    printf ' > %s GPU %s  %s' "$mark" "$gpu_idx" "$gpu_name"
+  else
+    printf '   %s GPU %s  %s' "$mark" "$gpu_idx" "$gpu_name"
+  fi
+}
+
+gpu_selection_supports_in_place_update() {
+  terminal_supports_in_place_update
+}
+
+update_gpu_selection_cursor() {
+  local previous=$1
+  local current=$2
+  local previous_line=${gpu_option_lines[$previous]:-}
+  local current_line=${gpu_option_lines[$current]:-}
+  local offset
+
+  [[ "$previous_line" =~ ^[0-9]+$ ]] || return 1
+  [[ "$current_line" =~ ^[0-9]+$ ]] || return 1
+  [[ "${gpu_prompt_line:-}" =~ ^[0-9]+$ ]] || return 1
+
+  offset=$((gpu_prompt_line - previous_line))
+  printf '\033[%sA' "$offset" >/dev/tty
+  render_gpu_selection_option_at_cursor "$previous" -1 >/dev/tty
+
+  offset=$((current_line - previous_line))
+  if (( offset > 0 )); then
+    printf '\033[%sB' "$offset" >/dev/tty
+  elif (( offset < 0 )); then
+    printf '\033[%sA' "$((-offset))" >/dev/tty
+  fi
+  render_gpu_selection_option_at_cursor "$current" "$current" >/dev/tty
+
+  offset=$((gpu_prompt_line - current_line))
+  printf '\033[%sB\r\033[2K' "$offset" >/dev/tty
+}
+
+select_gpu_devices_menu() {
+  local rows=() selected_devices idx=0 key count current_line gpu_idx gpu_name new_devices mark
+  local previous_idx redraw_menu=1 gpu_prompt_line
+  local -A gpu_option_lines=()
+  mapfile -t rows < <(list_nvidia_gpus || true)
+  selected_devices=${GPU_DEVICES:-$(detect_default_gpu_devices)}
+
+  if ((${#rows[@]} == 0)) || ! is_tty; then
+    selected_devices=$(prompt_default "GPU devices / CUDA_VISIBLE_DEVICES" "$selected_devices") || return 0
+    configure_gpu_parallel_layout "$selected_devices" || return 0
+    save_manager_state
+    return 0
+  fi
+
+  count=${#rows[@]}
+  while true; do
+    if (( redraw_menu )); then
+      clear >/dev/tty
+      {
+        banner
+        echo "GPU selection"
+        echo
+        echo "Space toggles a target GPU. C clears all. Enter continues to TP / PP selection."
+        echo
+        gpu_option_lines=()
+      for i in "${!rows[@]}"; do
+        current_line=${rows[$i]}
+        gpu_idx=${current_line%%$'\t'*}
+        gpu_name=${current_line#*$'\t'}
+        if gpu_selected "$gpu_idx" "$selected_devices"; then
+          mark="[x]"
+        else
+          mark="[ ]"
+        fi
+        if (( i == idx )); then
+          printf ' > %s GPU %s  %s\n' "$mark" "$gpu_idx" "$gpu_name"
+        else
+          printf '   %s GPU %s  %s\n' "$mark" "$gpu_idx" "$gpu_name"
+        fi
+          gpu_option_lines[$i]=$i
+      done
+      echo
+      printf 'Selected: %s    GPU count: %s\n' "${selected_devices:-none}" "$(gpu_device_count "$selected_devices")"
+      } >/dev/tty
+      gpu_prompt_line=$((count + 2))
+      redraw_menu=0
+    fi
+
+    IFS= read -rsn1 key </dev/tty || true
+    if [[ "$key" == $'\x1b' ]]; then
+      read -rsn2 -t 0.1 key </dev/tty || true
+      [[ -z "$key" ]] && return 0
+      previous_idx=$idx
+      case "$key" in
+        "[A") (( idx > 0 )) && idx=$((idx - 1)) ;;
+        "[B") (( idx < count - 1 )) && idx=$((idx + 1)) ;;
+      esac
+      if (( idx != previous_idx )); then
+        if gpu_selection_supports_in_place_update; then
+          update_gpu_selection_cursor "$previous_idx" "$idx" || {
+            printf '\n' >/dev/tty
+            redraw_menu=1
+          }
+        else
+          printf '\n' >/dev/tty
+          redraw_menu=1
+        fi
+      fi
+    elif [[ "$key" == " " ]]; then
+      current_line=${rows[$idx]}
+      gpu_idx=${current_line%%$'\t'*}
+      if gpu_selected "$gpu_idx" "$selected_devices"; then
+        new_devices=""
+        IFS=',' read -r -a parts <<< "${selected_devices// /}"
+        for part in "${parts[@]}"; do
+          [[ -z "$part" || "$part" == "$gpu_idx" ]] && continue
+          if [[ -n "$new_devices" ]]; then
+            new_devices+=",$part"
+          else
+            new_devices="$part"
+          fi
+        done
+        selected_devices="$new_devices"
+      else
+        if [[ -n "$selected_devices" ]]; then
+          selected_devices+=",$gpu_idx"
+        else
+          selected_devices="$gpu_idx"
+        fi
+      fi
+      redraw_menu=1
+    elif [[ "$key" == "c" || "$key" == "C" ]]; then
+      selected_devices=""
+      redraw_menu=1
+    elif [[ "$key" == "" ]]; then
+      if [[ -z "$selected_devices" ]]; then
+        echo "Select at least one GPU." >/dev/tty
+        sleep 1
+        continue
+      fi
+      configure_gpu_parallel_layout "$selected_devices" || return 0
+      save_manager_state
+      return 0
+    elif [[ "$key" == "q" || "$key" == "Q" ]]; then
+      return 0
+    fi
+  done
+}
+
+select_weight_dir() {
+  local selected draft_model
+  selected=$(select_model_path target "Target model checkpoint directory" "${MODEL_DIR:-}" 1) || return 0
+  MODEL_FAMILY=$(guess_model_family "$selected")
+  SERVED_NAME=$(basename "$selected")
+  if [[ "$MODEL_FAMILY" == deepseek_v41 ]]; then
+    [[ "$selected" == "${MODEL_DIR:-}" ]] || GGUF_FILE=""
+    MODEL_DIR="$selected"
+    QUANTIZATION=""
+    SPECULATIVE_MODEL=""
+    save_manager_state
+    return 0
+  fi
+  MODEL_DIR="$selected"
+  QUANTIZATION=$(guess_quantization "$MODEL_DIR")
+  draft_model=$(select_model_path draft "Draft model path or repo (DFlash only)" "${SPECULATIVE_MODEL:-}" 0) || return 0
+  SPECULATIVE_MODEL="$draft_model"
+  save_manager_state
+}
+
+apply_profile_preset_menu() {
+  local profiles=() selected profile_file choices=()
+  if [[ -n "${MODEL_FAMILY:-}" ]]; then
+    mapfile -t profiles < <(list_profiles_for_model "$MODEL_FAMILY" "${QUANTIZATION:-}")
+  else
+    mapfile -t profiles < <(list_profiles)
+  fi
+  if ((${#profiles[@]} == 0)); then
+    echo "No .env profiles found under $PROFILE_DIR."
+    echo
+    pause_enter
+    return 0
+  fi
+  choices=("Return" "${profiles[@]}")
+  selected=$(menu_select "Profile preset" "${PROFILE:-Return}" "${choices[@]}") || return 0
+  case "$selected" in
+    "Return")
+      return 0
+      ;;
+  esac
+  PROFILE="$selected"
+  profile_file="$PROFILE_DIR/$PROFILE"
+  if is_tty; then
+    clear >/dev/tty 2>/dev/null || true
+  fi
+  banner
+  echo "Applying profile preset: $PROFILE"
+  echo
+  profile_summary "$profile_file"
+  echo
+  echo "Profile applied. Use \"Edit current runtime parameters\" if you want to override fields."
+  echo
+  apply_profile_overrides "$profile_file"
+  normalize_mode
+  save_manager_state
+  pause_enter
+}
+
+save_current_profile_menu() {
+  local family_dir profile_name safe_name target_dir target_file answer
+
+  if ! is_tty; then
+    return 0
+  fi
+
+  family_dir=$(profile_family_dir)
+  target_dir="$PROFILE_DIR/$family_dir/user"
+
+  while true; do
+    profile_name=$(read_line_with_esc "New profile name [${SERVED_NAME:-user-profile}] (Esc to cancel): ") || return 0
+    [[ -z "$profile_name" ]] && profile_name=${SERVED_NAME:-user-profile}
+    safe_name=$(sanitize_profile_name "$profile_name")
+    target_file="$target_dir/${safe_name}.env"
+    if [[ -e "$target_file" ]]; then
+      answer=$(read_line_with_esc "Profile exists. Overwrite $target_file? [y/N]: ") || return 0
+      case "$answer" in
+        y|Y) break ;;
+        *) continue ;;
+      esac
+    else
+      break
+    fi
+  done
+
+  mkdir -p "$target_dir"
+  : > "$target_file.tmp"
+  write_profile_entry "$target_file.tmp" MODE "${MODE:-fast}"
+  write_profile_entry "$target_file.tmp" MODEL_FAMILY "${MODEL_FAMILY:-}"
+  write_profile_entry "$target_file.tmp" MODEL_VARIANT "${MODEL_VARIANT:-}"
+  write_profile_entry "$target_file.tmp" QUANTIZATION "${QUANTIZATION:-}"
+  write_profile_entry "$target_file.tmp" KV_CACHE_MIB "${KV_CACHE_MIB:-}"
+  write_profile_entry "$target_file.tmp" KV_CACHE_DTYPE "${KV_CACHE_DTYPE:-}"
+  write_profile_entry "$target_file.tmp" VLLM_KV_CACHE_LAYOUT "${VLLM_KV_CACHE_LAYOUT:-}"
+  write_profile_entry "$target_file.tmp" DECODE_CONTEXT_PARALLEL_SIZE "${DECODE_CONTEXT_PARALLEL_SIZE:-}"
+  write_profile_entry "$target_file.tmp" MAX_MODEL_LEN "${MAX_MODEL_LEN:-}"
+  write_profile_entry "$target_file.tmp" GPU_UTIL "${GPU_UTIL:-}"
+  write_profile_entry "$target_file.tmp" MAX_BATCHED_TOKENS "${MAX_BATCHED_TOKENS:-}"
+  write_profile_entry "$target_file.tmp" MAX_NUM_SEQS "${MAX_NUM_SEQS:-}"
+  write_profile_entry "$target_file.tmp" LONG_PREFILL_TOKEN_THRESHOLD "${LONG_PREFILL_TOKEN_THRESHOLD:-}"
+  write_profile_entry "$target_file.tmp" NO_ASYNC_SCHEDULING "${NO_ASYNC_SCHEDULING:-}"
+  write_profile_entry "$target_file.tmp" SPECULATIVE_METHOD "${SPECULATIVE_METHOD:-none}"
+  write_profile_entry "$target_file.tmp" SPECULATIVE_TOKENS "$(effective_speculative_tokens)"
+  write_profile_entry "$target_file.tmp" SPECULATIVE_DRAFT_SAMPLE_METHOD "${SPECULATIVE_DRAFT_SAMPLE_METHOD:-}"
+  write_profile_entry "$target_file.tmp" MESSAGE_TYPE "${MESSAGE_TYPE:-text-only}"
+  write_profile_entry "$target_file.tmp" MM_PROCESSOR_KWARGS "${MM_PROCESSOR_KWARGS:-}"
+  mv "$target_file.tmp" "$target_file"
+
+  PROFILE="$family_dir/user/${safe_name}.env"
+  save_manager_state
+  echo "Saved profile: $target_file"
+  echo "Launch mode: ${MODE:-fast}"
+  echo
+  pause_enter
+}
+
+change_profile_dir_menu() {
+  local selected_dir
+  selected_dir=$(prompt_required_dir "Profile directory" "${PROFILE_DIR:-$MANAGER_ROOT/profiles}") || return 0
+  PROFILE_DIR="$selected_dir"
+  TEMPLATE_DIR="$PROFILE_DIR/templates"
+  save_manager_state
+}
+
+change_template_dir_menu() {
+  local selected_dir
+  selected_dir=$(prompt_required_dir "Template directory" "${TEMPLATE_DIR:-$PROFILE_DIR/templates}") || return 0
+  TEMPLATE_DIR="$selected_dir"
+  save_manager_state
+}
+
+select_template_preset_menu() {
+  local templates=() choices=() selected resolved
+  mapfile -t templates < <(list_template_presets)
+  choices=("model default")
+  if ((${#templates[@]} > 0)); then
+    choices+=("${templates[@]}")
+  fi
+  choices+=("manual path" "change template directory" "Return")
+
+  selected=$(menu_select "Chat template preset" "$(current_template_label)" "${choices[@]}") || return 0
+  case "$selected" in
+    "model default")
+      CHAT_TEMPLATE_PRESET=""
+      CHAT_TEMPLATE_FILE=""
+      save_manager_state
+      ;;
+    "manual path")
+      CHAT_TEMPLATE_FILE=$(prompt_optional "Chat template file" "${CHAT_TEMPLATE_FILE:-}") || return 0
+      CHAT_TEMPLATE_PRESET=""
+      save_manager_state
+      ;;
+    "change template directory")
+      change_template_dir_menu
+      ;;
+    "Return")
+      return 0
+      ;;
+    *)
+      if resolved=$(resolve_template_file "$selected"); then
+        CHAT_TEMPLATE_PRESET="$selected"
+        CHAT_TEMPLATE_FILE="$resolved"
+        save_manager_state
+      else
+        echo "Template preset not found: $selected"
+        echo
+        pause_enter
+      fi
+      ;;
+  esac
+}
+
+edit_reasoning_defaults_menu() {
+  local selected choices=()
+  choices=(
+    "template default"
+    "thinking on"
+    "thinking off"
+    "custom kwargs"
+    "reasoning parser"
+    "Return"
+  )
+  selected=$(menu_select "Reasoning defaults" "$(current_reasoning_label)" "${choices[@]}") || return 0
+  case "$selected" in
+    "template default")
+      REASONING_MODE=""
+      DEFAULT_CHAT_TEMPLATE_KWARGS=""
+      save_manager_state
+      ;;
+    "thinking on")
+      REASONING_MODE=on
+      DEFAULT_CHAT_TEMPLATE_KWARGS='{"enable_thinking":true}'
+      save_manager_state
+      ;;
+    "thinking off")
+      REASONING_MODE=off
+      DEFAULT_CHAT_TEMPLATE_KWARGS='{"enable_thinking":false}'
+      save_manager_state
+      ;;
+    "custom kwargs")
+      DEFAULT_CHAT_TEMPLATE_KWARGS=$(prompt_optional "Default chat template kwargs JSON" "${DEFAULT_CHAT_TEMPLATE_KWARGS:-}") || return 0
+      REASONING_MODE=custom
+      save_manager_state
+      ;;
+    "reasoning parser")
+      echo "Use off to disable the automatic parser default for diagnostics."
+      REASONING_PARSER=$(prompt_optional "Reasoning parser" "${REASONING_PARSER:-}") || return 0
+      save_manager_state
+      ;;
+    "Return")
+      return 0
+      ;;
+  esac
+}
+
+edit_tool_calling_menu() {
+  local selected choices=()
+  choices=(
+    "off"
+    "auto tool choice"
+    "tool call parser"
+    "tool parser plugin"
+    "Return"
+  )
+  selected=$(menu_select "Tool calling defaults" "$(current_tool_calling_label)" "${choices[@]}") || return 0
+  case "$selected" in
+    "off")
+      ENABLE_AUTO_TOOL_CHOICE=0
+      save_manager_state
+      ;;
+    "auto tool choice")
+      ENABLE_AUTO_TOOL_CHOICE=1
+      if [[ -z "${TOOL_CALL_PARSER:-}" ]]; then
+        TOOL_CALL_PARSER=$(prompt_default "Tool call parser" "qwen3_xml") || return 0
+      fi
+      VLLM_ENFORCE_STRICT_TOOL_CALLING=${VLLM_ENFORCE_STRICT_TOOL_CALLING:-1}
+      save_manager_state
+      ;;
+    "tool call parser")
+      TOOL_CALL_PARSER=$(prompt_optional "Tool call parser" "${TOOL_CALL_PARSER:-}") || return 0
+      save_manager_state
+      ;;
+    "tool parser plugin")
+      TOOL_PARSER_PLUGIN=$(prompt_optional "Tool parser plugin module path" "${TOOL_PARSER_PLUGIN:-}") || return 0
+      save_manager_state
+      ;;
+    "Return")
+      return 0
+      ;;
+  esac
+}
+
+select_profile_preset() {
+  local selected choices=()
+
+  while true; do
+    if is_tty; then
+      clear >/dev/tty 2>/dev/null || true
+    fi
+    banner
+    echo "Profile manager"
+    echo
+    echo "Profiles are presets. Applying one fills the runtime parameters, then you"
+    echo "can override every field before launching."
+    echo
+    printf '  Current profile dir: %s\n' "${PROFILE_DIR:-$MANAGER_ROOT/profiles}"
+    printf '  Current profile:     %s\n' "$(current_profile_label)"
+    printf '  Template dir:        %s\n' "${TEMPLATE_DIR:-$PROFILE_DIR/templates}"
+    printf '  Chat template:       %s\n' "$(current_template_label)"
+    printf '  Reasoning default:   %s\n' "$(current_reasoning_label)"
+    printf '  Tool calling:        %s\n' "$(current_tool_calling_label)"
+    echo
+
+    choices=(
+      "Apply profile preset"
+      "Chat template preset"
+      "Reasoning defaults"
+      "Tool calling defaults"
+      "Edit current runtime parameters"
+      "Save current profile"
+      "Change profile directory"
+      "Clear profile"
+      "Show profile list"
+      "Return"
+    )
+    selected=$(menu_select "Profile action" "Apply profile preset" "${choices[@]}") || return 0
+    case "$selected" in
+      "Apply profile preset")
+        apply_profile_preset_menu
+        ;;
+      "Chat template preset")
+        select_template_preset_menu
+        ;;
+      "Reasoning defaults")
+        edit_reasoning_defaults_menu
+        ;;
+      "Tool calling defaults")
+        edit_tool_calling_menu
+        ;;
+      "Edit current runtime parameters")
+        runtime_parameter_menu
+        ;;
+      "Save current profile")
+        save_current_profile_menu
+        ;;
+      "Change profile directory")
+        change_profile_dir_menu
+        ;;
+      "Clear profile")
+        PROFILE=""
+        save_manager_state
+        ;;
+      "Show profile list")
+        show_profiles
+        ;;
+      "Return")
+        return 0
+        ;;
+    esac
+  done
+}
+
+prompt_optional() {
+  local label=$1
+  local default=${2:-}
+  local answer
+
+  if ! is_tty; then
+    printf '%s\n' "$default"
+    return 0
+  fi
+
+  answer=$(read_line_with_esc "$label [${default:-empty}] (type '-' to clear, Esc to cancel): ") || return 130
+  if [[ "$answer" == "-" ]]; then
+    printf '\n'
+  elif [[ -z "$answer" ]]; then
+    printf '%s\n' "$default"
+  else
+    printf '%s\n' "$answer"
+  fi
+}
+
+prompt_toggle01() {
+  local label=$1
+  local default=${2:-0}
+  local answer
+
+  while true; do
+    answer=$(read_line_with_esc "$label [$default] (0/1, Enter to keep, Esc to cancel): ") || return 130
+    case "$answer" in
+      "")
+        printf '%s\n' "$default"
+        return 0
+        ;;
+      0|1)
+        printf '%s\n' "$answer"
+        return 0
+        ;;
+      *)
+        echo "Please enter 0 or 1." >&2
+        ;;
+    esac
+  done
+}
+
+edit_advanced_parameters() {
+  local answer
+
+  if ! is_tty; then
+    return 0
+  fi
+
+  answer=$(read_line_with_esc "Edit advanced optional parameters? [y/N]: ") || return 0
+  case "$answer" in
+    y|Y) ;;
+    *) return 0 ;;
+  esac
+
+  echo
+  ATTENTION_BACKEND=$(prompt_optional "Attention backend" "${ATTENTION_BACKEND:-}") || return 0
+  HF_OVERRIDES_JSON=$(prompt_optional "HF overrides JSON" "${HF_OVERRIDES_JSON:-}") || return 0
+  ADDITIONAL_CONFIG_JSON=$(prompt_optional "Additional config JSON" "${ADDITIONAL_CONFIG_JSON:-}") || return 0
+  SPECULATIVE_METHOD=$(prompt_optional "Speculative method (empty/mtp/dflash/dflash2)" "${SPECULATIVE_METHOD:-}") || return 0
+  SPECULATIVE_MODEL=$(select_model_path draft "Speculative draft model path or repo" "${SPECULATIVE_MODEL:-}" 0) || return 0
+  SPECULATIVE_TOKENS=$(prompt_optional "Speculative tokens" "${SPECULATIVE_TOKENS:-}") || return 0
+  SPECULATIVE_DRAFT_TP_SIZE=$(prompt_optional "Speculative draft TP size" "${SPECULATIVE_DRAFT_TP_SIZE:-}") || return 0
+  SPECULATIVE_MAX_MODEL_LEN=$(prompt_optional "Speculative draft max_model_len" "${SPECULATIVE_MAX_MODEL_LEN:-}") || return 0
+  SPECULATIVE_ATTENTION_BACKEND=$(prompt_optional "Speculative draft attention backend" "${SPECULATIVE_ATTENTION_BACKEND:-}") || return 0
+  SPECULATIVE_KV_CACHE_DTYPE=$(prompt_optional "Speculative draft KV cache dtype" "${SPECULATIVE_KV_CACHE_DTYPE:-}") || return 0
+  SPECULATIVE_DISABLE_PADDED_DRAFTER_BATCH=$(prompt_toggle01 "Disable padded drafter batch" "${SPECULATIVE_DISABLE_PADDED_DRAFTER_BATCH:-0}") || return 0
+  SPECULATIVE_USE_LOCAL_ARGMAX_REDUCTION=$(prompt_toggle01 "Use local argmax reduction" "${SPECULATIVE_USE_LOCAL_ARGMAX_REDUCTION:-0}") || return 0
+  SPECULATIVE_CONFIG=$(prompt_optional "Speculative config JSON" "${SPECULATIVE_CONFIG:-}") || return 0
+  COMPILATION_CONFIG_JSON=$(prompt_optional "Compilation config JSON" "${COMPILATION_CONFIG_JSON:-}") || return 0
+  MM_LIMIT_JSON=$(prompt_optional "Multimodal limit JSON" "${MM_LIMIT_JSON:-}") || return 0
+  if [[ -n "${MM_LIMIT_JSON:-}" && "${MESSAGE_TYPE:-text-only}" == "text-only" ]]; then
+    MESSAGE_TYPE=text+image
+    LANGUAGE_MODEL_ONLY=0
+    SKIP_MM_PROFILING=0
+  fi
+  LANGUAGE_MODEL_ONLY=$(prompt_toggle01 "Language-model only" "${LANGUAGE_MODEL_ONLY:-1}") || return 0
+  SKIP_MM_PROFILING=$(prompt_toggle01 "Skip multimodal profiling" "${SKIP_MM_PROFILING:-1}") || return 0
+  ENFORCE_EAGER=$(prompt_toggle01 "Enforce eager" "${ENFORCE_EAGER:-0}") || return 0
+  NO_ASYNC_SCHEDULING=$(prompt_toggle01 "No async scheduling" "${NO_ASYNC_SCHEDULING:-0}") || return 0
+  DISABLE_HYBRID_KV_CACHE_MANAGER=$(prompt_toggle01 "Disable hybrid KV cache manager" "${DISABLE_HYBRID_KV_CACHE_MANAGER:-0}") || return 0
+  DISABLE_PREFIX_CACHING=$(prompt_toggle01 "Disable prefix caching" "${DISABLE_PREFIX_CACHING:-0}") || return 0
+  if [[ "${DISABLE_PREFIX_CACHING:-0}" == "1" ]]; then
+    ENABLE_PREFIX_CACHING=0
+    KV_DISK_CACHE_DIR=""
+    KV_DISK_CPU_BYTES=""
+  fi
+  CUSTOM_ALL_REDUCE_MODE=$(prompt_optional "Custom all-reduce mode (auto/off)" "${CUSTOM_ALL_REDUCE_MODE:-auto}") || return 0
+  unset DISABLE_CUSTOM_ALL_REDUCE
+  DISABLE_LOG_STATS=$(prompt_toggle01 "Disable log stats" "${DISABLE_LOG_STATS:-0}") || return 0
+  normalize_message_type_defaults || return 1
+}
+
+edit_runtime_parameters() {
+  local answer kv_choice message_choice current_message_type
+
+  if is_tty; then
+    clear >/dev/tty 2>/dev/null || true
+    banner
+    echo "Runtime parameters"
+    echo
+    echo "Press Enter to keep the current value. Type '-' on optional fields to clear."
+    echo
+  fi
+
+  MODEL_FAMILY=$(prompt_default "Model architecture (qwen35/qwen35moe/qwen4/qwen4_moe/gemma4)" "${MODEL_FAMILY:-$(guess_model_family "${MODEL_DIR:-}")}") || return 0
+  MODEL_VARIANT=$(prompt_optional "Weight precision/profile variant" "${MODEL_VARIANT:-}") || return 0
+  SERVED_NAME=$(prompt_default "Served model name" "${SERVED_NAME:-${MODEL_DIR:+$(basename "$MODEL_DIR")}}") || return 0
+  QUANTIZATION=$(prompt_default "vLLM --quantization (empty/auto, fp8, gptq_marlin, awq_marlin, compressed-tensors, quark)" "${QUANTIZATION:-$(guess_quantization "${MODEL_DIR:-}")}") || return 0
+
+  kv_choice=$(menu_select "KV precision" "${KV_CACHE_DTYPE:-fp16}" fp16 int8_per_token_head turboquant_k8v4 turboquant_4bit_nc) || return 0
+  if [[ "$kv_choice" == "fp16" ]]; then
+    KV_CACHE_DTYPE=""
+  else
+    KV_CACHE_DTYPE="$kv_choice"
+  fi
+
+  MAX_MODEL_LEN=$(prompt_default "Context tokens" "${MAX_MODEL_LEN:-$(default_context_tokens)}") || return 0
+  GPU_UTIL=$(prompt_default "GPU memory utilization" "${GPU_UTIL:-$(default_gpu_util)}") || return 0
+  MAX_BATCHED_TOKENS=$(prompt_default "Max batched tokens" "${MAX_BATCHED_TOKENS:-2048}") || return 0
+  MAX_NUM_SEQS=$(prompt_default "Max concurrent sequences" "${MAX_NUM_SEQS:-1}") || return 0
+  edit_speculative_decode_menu
+
+  current_message_type=${MESSAGE_TYPE:-text-only}
+  [[ -n "${MM_LIMIT_JSON:-}" ]] && current_message_type=text+image
+  message_choice=$(menu_select "Message type" "$current_message_type" "text-only" "text+image") || return 0
+  MESSAGE_TYPE="$message_choice"
+  if [[ "$MESSAGE_TYPE" == "text+image" ]]; then
+    MM_IMAGE_LIMIT=$(prompt_default "Maximum images per prompt" "${MM_IMAGE_LIMIT:-64}") || return 0
+    MM_IMAGE_LIMIT=$(normalize_mm_image_limit "$MM_IMAGE_LIMIT") || return 1
+    if ! config_key_has_explicit_value MM_LIMIT_JSON; then
+      MM_LIMIT_JSON=$(printf '{"image":%s,"video":0,"audio":0}' "$MM_IMAGE_LIMIT")
+    fi
+    LANGUAGE_MODEL_ONLY=0
+    SKIP_MM_PROFILING=0
+  else
+    MM_LIMIT_JSON=""
+    LANGUAGE_MODEL_ONLY=1
+    SKIP_MM_PROFILING=1
+  fi
+  edit_advanced_parameters
+  normalize_message_type_defaults || return 1
+
+  save_manager_state
+}
+
+edit_kv_precision_menu() {
+  local kv_choice
+  kv_choice=$(menu_select "KV precision" "${KV_CACHE_DTYPE:-fp16}" fp16 int8_per_token_head turboquant_k8v4 turboquant_4bit_nc) || return 0
+  if [[ "$kv_choice" == "fp16" ]]; then
+    KV_CACHE_DTYPE=""
+  else
+    KV_CACHE_DTYPE="$kv_choice"
+  fi
+  save_manager_state
+}
+
+edit_message_type_menu() {
+  local current_message_type message_choice
+  current_message_type=${MESSAGE_TYPE:-text-only}
+  [[ -n "${MM_LIMIT_JSON:-}" ]] && current_message_type=text+image
+  message_choice=$(menu_select "Message type" "$current_message_type" "text-only" "text+image") || return 0
+  MESSAGE_TYPE="$message_choice"
+  if [[ "$MESSAGE_TYPE" == "text+image" ]]; then
+    MM_IMAGE_LIMIT=$(prompt_default "Maximum images per prompt" "${MM_IMAGE_LIMIT:-64}") || return 0
+    MM_IMAGE_LIMIT=$(normalize_mm_image_limit "$MM_IMAGE_LIMIT") || return 1
+    if ! config_key_has_explicit_value MM_LIMIT_JSON; then
+      MM_LIMIT_JSON=$(printf '{"image":%s,"video":0,"audio":0}' "$MM_IMAGE_LIMIT")
+    fi
+    LANGUAGE_MODEL_ONLY=0
+    SKIP_MM_PROFILING=0
+  else
+    MM_LIMIT_JSON=""
+    LANGUAGE_MODEL_ONLY=1
+    SKIP_MM_PROFILING=1
+  fi
+  normalize_message_type_defaults || return 1
+  save_manager_state
+}
+
+edit_prefix_cache_menu() {
+  local choice
+
+  choice=$(menu_select "Prefix cache" "$(current_prefix_cache_label)" enabled disabled) || return 0
+  case "$choice" in
+    disabled)
+      DISABLE_PREFIX_CACHING=1
+      ENABLE_PREFIX_CACHING=0
+      KV_DISK_CACHE_DIR=""
+      KV_DISK_CPU_BYTES=""
+      ;;
+    *)
+      ENABLE_PREFIX_CACHING=1
+      DISABLE_PREFIX_CACHING=0
+      ENABLE_PROMPT_TOKENS_DETAILS=1
+      ;;
+  esac
+  save_manager_state
+}
+
+edit_disk_kv_cache_menu() {
+  local choice dir cpu_bytes
+  local current=disabled
+  [[ -n "${KV_DISK_CACHE_DIR:-}" ]] && current=enabled
+  choice=$(menu_select "Disk KV cache" "$current" disabled enabled) || return 0
+  if [[ "$choice" == enabled ]]; then
+    dir=$(prompt_default "SSD cache directory" "${KV_DISK_CACHE_DIR:-/mnt/nvme/vllm-kv-cache}") || return 0
+    cpu_bytes=$(prompt_default "CPU staging bytes" "${KV_DISK_CPU_BYTES:-4294967296}") || return 0
+    if ! KV_DISK_CACHE_DIR=$dir KV_DISK_CPU_BYTES=$cpu_bytes validate_disk_kv_cache_config; then
+      return 1
+    fi
+    KV_DISK_CACHE_DIR=$dir
+    KV_DISK_CPU_BYTES=$cpu_bytes
+  else
+    KV_DISK_CACHE_DIR=""
+    KV_DISK_CPU_BYTES=""
+  fi
+  save_manager_state
+}
+
+clear_speculative_decode_settings() {
+  MTP_K=0
+  SPECULATIVE_METHOD=""
+  SPECULATIVE_TOKENS=""
+  SPECULATIVE_DRAFT_TP_SIZE=""
+  SPECULATIVE_MAX_MODEL_LEN=""
+  SPECULATIVE_ATTENTION_BACKEND=""
+  SPECULATIVE_KV_CACHE_DTYPE=""
+  SPECULATIVE_DISABLE_PADDED_DRAFTER_BATCH=0
+  SPECULATIVE_USE_LOCAL_ARGMAX_REDUCTION=0
+  SPECULATIVE_DRAFT_SAMPLE_METHOD=""
+  SPECULATIVE_CONFIG=""
+}
+
+edit_spec_decode_metrics_menu() {
+  local current choice
+
+  current=${PER_REQUEST_SPEC_DECODE_METRICS:-none}
+  choice=$(menu_select "Per-request speculative metrics" "$current" none summary detailed) || return 0
+  PER_REQUEST_SPEC_DECODE_METRICS=$choice
+  save_manager_state
+}
+
+configure_mtp_shortcut() {
+  local tokens=$1
+
+  clear_speculative_decode_settings
+  SPECULATIVE_METHOD=mtp
+  SPECULATIVE_TOKENS=$tokens
+  MTP_K=$tokens
+}
+
+configure_dflash_shortcut() {
+  local model=$1
+  local tokens=$2
+  local draft_tp=${3:-}
+  local draft_max_model_len=${4:-}
+  local attention_backend=${5:-}
+  local disable_padded=${6:-0}
+  local use_local_argmax=${7:-0}
+  local kv_cache_dtype=${8:-}
+  local draft_sample_method=${9:-greedy}
+
+  clear_speculative_decode_settings
+  SPECULATIVE_METHOD=dflash
+  SPECULATIVE_MODEL=$model
+  SPECULATIVE_TOKENS=$tokens
+  SPECULATIVE_DRAFT_TP_SIZE=$draft_tp
+  SPECULATIVE_MAX_MODEL_LEN=$draft_max_model_len
+  SPECULATIVE_ATTENTION_BACKEND=$attention_backend
+  SPECULATIVE_KV_CACHE_DTYPE=$kv_cache_dtype
+  SPECULATIVE_DRAFT_SAMPLE_METHOD=$draft_sample_method
+  SPECULATIVE_DISABLE_PADDED_DRAFTER_BATCH=$disable_padded
+  SPECULATIVE_USE_LOCAL_ARGMAX_REDUCTION=$use_local_argmax
+}
+
+configure_speculative_json() {
+  local spec_json=$1
+
+  clear_speculative_decode_settings
+  SPECULATIVE_CONFIG=$spec_json
+}
+
+edit_speculative_decode_menu() {
+  local current method_choice tokens default_tokens spec_json
+  local draft_model draft_tp draft_max_model_len attention_backend kv_cache_dtype disable_padded use_local_argmax draft_sample_method
+
+  local -a methods=(disabled mtp dflash dflash2 raw-json)
+  if [[ "${MODEL_FAMILY:-}" == deepseek_v41 ]]; then
+    methods=(disabled dspark raw-json)
+  fi
+  current=$(current_speculative_label)
+  method_choice=$(menu_select "Spec decode" "$current" "${methods[@]}") || return 0
+
+  case "$method_choice" in
+    disabled)
+      clear_speculative_decode_settings
+      ;;
+    mtp)
+      default_tokens=$(effective_speculative_tokens)
+      if [[ "$default_tokens" == "0" ]]; then
+        default_tokens=${SPECULATIVE_TOKENS:-${MTP_K:-3}}
+      fi
+      tokens=$(prompt_default "MTP speculative tokens" "$default_tokens") || return 0
+      configure_mtp_shortcut "$tokens"
+      ;;
+    dspark)
+      draft_model=$(select_model_path draft "Local DeepSeek DSpark checkpoint" "$(effective_speculative_model)" 2) || return 0
+      tokens=$(prompt_default "DSpark speculative tokens" "${SPECULATIVE_TOKENS:-7}") || return 0
+      clear_speculative_decode_settings
+      SPECULATIVE_METHOD=dspark
+      SPECULATIVE_MODEL=$draft_model
+      SPECULATIVE_TOKENS=$tokens
+      ;;
+    dflash|dflash2)
+      default_tokens=$(effective_speculative_tokens)
+      if [[ "$default_tokens" == "0" ]]; then
+        default_tokens=${SPECULATIVE_TOKENS:-7}
+      fi
+      draft_model=$(select_model_path draft "DFlash2 draft model path or repo" "$(effective_speculative_model)" 2) || return 0
+      tokens=$(prompt_default "DFlash speculative tokens" "$default_tokens") || return 0
+      draft_tp=$(prompt_optional "DFlash draft TP size" "${SPECULATIVE_DRAFT_TP_SIZE:-}") || return 0
+      draft_max_model_len=$(prompt_optional "DFlash draft max_model_len" "${SPECULATIVE_MAX_MODEL_LEN:-}") || return 0
+      attention_backend=$(prompt_optional "DFlash draft attention backend" "${SPECULATIVE_ATTENTION_BACKEND:-}") || return 0
+      kv_cache_dtype=$(prompt_default "DFlash draft KV cache dtype" "${SPECULATIVE_KV_CACHE_DTYPE:-float16}") || return 0
+      draft_sample_method=$(menu_select "DFlash draft sample method" "$(effective_speculative_draft_sample_method)" greedy probabilistic) || return 0
+      disable_padded=$(prompt_toggle01 "Disable padded drafter batch" "${SPECULATIVE_DISABLE_PADDED_DRAFTER_BATCH:-0}") || return 0
+      use_local_argmax=$(prompt_toggle01 "Use local argmax reduction" "${SPECULATIVE_USE_LOCAL_ARGMAX_REDUCTION:-0}") || return 0
+      configure_dflash_shortcut \
+        "$draft_model" \
+        "$tokens" \
+        "$draft_tp" \
+        "$draft_max_model_len" \
+        "$attention_backend" \
+        "$disable_padded" \
+        "$use_local_argmax" \
+        "$kv_cache_dtype" \
+        "$draft_sample_method"
+      ;;
+    raw-json)
+      spec_json=$(prompt_optional "Speculative config JSON" "${SPECULATIVE_CONFIG:-}") || return 0
+      if [[ -n "$spec_json" ]]; then
+        configure_speculative_json "$spec_json"
+      else
+        clear_speculative_decode_settings
+      fi
+      ;;
+  esac
+}
+
+runtime_parameter_menu() {
+  local selected choices=()
+  local model_family_value model_variant_value served_name_value
+  local quantization_value kv_value context_value gpu_util_value
+  local batch_tokens_value max_sequences_value spec_decode_value spec_metrics_value message_type_value
+  local template_value reasoning_value tool_calling_value prefix_cache_value disk_kv_value
+
+  while true; do
+    model_family_value=$(menu_value "${MODEL_FAMILY:-$(guess_model_family "${MODEL_DIR:-}")}")
+    model_variant_value=$(menu_value "${MODEL_VARIANT:-}")
+    served_name_value=$(menu_value "${SERVED_NAME:-}")
+    quantization_value=$(menu_value "${QUANTIZATION:-auto}")
+    kv_value=$(menu_value "${KV_CACHE_DTYPE:-fp16}")
+    context_value=$(menu_value "${MAX_MODEL_LEN:-$(default_context_tokens)}")
+    gpu_util_value=$(menu_value "${GPU_UTIL:-$(default_gpu_util)}")
+    batch_tokens_value=$(menu_value "${MAX_BATCHED_TOKENS:-2048}")
+    max_sequences_value=$(menu_value "${MAX_NUM_SEQS:-1}")
+    spec_decode_value=$(menu_value "$(current_speculative_label)")
+    spec_metrics_value=$(menu_value "${PER_REQUEST_SPEC_DECODE_METRICS:-none}")
+    message_type_value=$(menu_value "${MESSAGE_TYPE:-text-only}")
+    template_value=$(menu_value "$(current_template_label)")
+    reasoning_value=$(menu_value "$(current_reasoning_label)")
+    tool_calling_value=$(menu_value "$(current_tool_calling_label)")
+    prefix_cache_value=$(menu_value "$(current_prefix_cache_label)")
+    disk_kv_value=$(menu_value "${KV_DISK_CACHE_DIR:-disabled}")
+
+    if is_tty; then
+      clear >/dev/tty 2>/dev/null || true
+    fi
+    banner
+    echo "Runtime parameter overrides"
+    echo
+    choices=("Model architecture: $model_family_value")
+    choices+=(
+      "Weight variant: $model_variant_value"
+      "Served name: $served_name_value"
+      "vLLM --quantization: $quantization_value"
+      "KV precision: $kv_value"
+      "Context tokens: $context_value"
+      "GPU util: $gpu_util_value"
+      "Batch tokens: $batch_tokens_value"
+      "Max sequences: $max_sequences_value"
+      "Spec decode: $spec_decode_value"
+      "Spec metrics: $spec_metrics_value"
+      "Message type: $message_type_value"
+      "Chat template: $template_value"
+      "Reasoning defaults: $reasoning_value"
+      "Tool calling: $tool_calling_value"
+      "Prefix cache: $prefix_cache_value"
+      "Disk KV cache: $disk_kv_value"
+      "Advanced options"
+      "Edit all fields"
+      "Return"
+    )
+    if [[ "${MODEL_FAMILY:-}" == qwen4 && "${MODEL_VARIANT:-}" == flash-next-gguf ]]; then
+      choices+=("GGUF first shard: ${GGUF_FILE:-unset}" "GGUF vision projector: ${GGUF_MM_PROJ:-unset}")
+      choices+=("GGUF QSA KV on RAM: ${GGUF_QSA_CPU_GIB:-0} GiB/GPU"
+        "GGUF QSA KV before spill: ${GGUF_QSA_GPU_MIB:-0} MiB/GPU"
+        "GGUF expert weights on RAM: ${GGUF_EXPERT_CPU_GIB:-0} GiB/GPU"
+        "GGUF hot expert slots: ${GGUF_EXPERT_CACHE_SLOTS:-0} per RAM-backed projection")
+    fi
+    if [[ "${MODEL_FAMILY:-}" == deepseek_v41 ]]; then
+      choices+=("GGUF first shard: ${GGUF_FILE:-unset}")
+    fi
+    if [[ "${MODEL_FAMILY:-}" == qwen4 || "${MODEL_FAMILY:-}" == qwen4_moe ]]; then
+      choices=("PLE placement: $(requested_ple_placement)" "${choices[@]}")
+    fi
+    selected=$(menu_select "Runtime parameter" "Return" "${choices[@]}") || return 0
+    case "$selected" in
+      "GGUF first shard:"*)
+        GGUF_FILE=$(prompt_optional "First GGUF shard" "${GGUF_FILE:-}") || continue
+        save_manager_state
+        ;;
+      "GGUF vision projector:"*)
+        GGUF_MM_PROJ=$(prompt_optional "GGUF vision projector" "${GGUF_MM_PROJ:-}") || continue
+        save_manager_state
+        ;;
+      "GGUF QSA KV on RAM:"*)
+        GGUF_QSA_CPU_GIB=$(prompt_default "Locked RAM budget for QSA K/V per GPU in GiB (0 keeps it on GPU)" "${GGUF_QSA_CPU_GIB:-0}") || continue
+        save_manager_state
+        ;;
+      "GGUF QSA KV before spill:"*)
+        GGUF_QSA_GPU_MIB=$(prompt_default "GPU MiB reserved for QSA K/V before spilling to RAM (even number, 0 uses RAM only)" "${GGUF_QSA_GPU_MIB:-0}") || continue
+        save_manager_state
+        ;;
+      "GGUF expert weights on RAM:"*)
+        GGUF_EXPERT_CPU_GIB=$(prompt_default "Locked RAM budget for routed experts per GPU in GiB (0 keeps them on GPU)" "${GGUF_EXPERT_CPU_GIB:-0}") || continue
+        save_manager_state
+        ;;
+      "GGUF hot expert slots:"*)
+        GGUF_EXPERT_CACHE_SLOTS=$(prompt_default "GPU cache slots per RAM-backed expert projection (0 disables caching)" "${GGUF_EXPERT_CACHE_SLOTS:-0}") || continue
+        save_manager_state
+        ;;
+      "PLE placement:"*)
+        local placement
+        placement=$(menu_select "PLE placement" "$(requested_ple_placement)" auto ram ssd) || continue
+        PLE_PLACEMENT=$placement
+        save_manager_state
+        ;;
+      "Model architecture:"*)
+        MODEL_FAMILY=$(prompt_default "Model architecture (qwen35/qwen35moe/qwen4/qwen4_moe/gemma4)" "${MODEL_FAMILY:-$(guess_model_family "${MODEL_DIR:-}")}") || continue
+        save_manager_state
+        ;;
+      "Weight variant:"*)
+        MODEL_VARIANT=$(prompt_optional "Weight precision/profile variant" "${MODEL_VARIANT:-}") || continue
+        save_manager_state
+        ;;
+      "Served name:"*)
+        SERVED_NAME=$(prompt_default "Served model name" "${SERVED_NAME:-${MODEL_DIR:+$(basename "$MODEL_DIR")}}") || continue
+        save_manager_state
+        ;;
+      "vLLM --quantization:"*)
+        QUANTIZATION=$(prompt_default "vLLM --quantization (empty/auto, fp8, gptq_marlin, awq_marlin, compressed-tensors, quark)" "${QUANTIZATION:-$(guess_quantization "${MODEL_DIR:-}")}") || continue
+        save_manager_state
+        ;;
+      "KV precision:"*)
+        edit_kv_precision_menu
+        ;;
+      "Context tokens:"*)
+        MAX_MODEL_LEN=$(prompt_default "Context tokens" "${MAX_MODEL_LEN:-$(default_context_tokens)}") || continue
+        save_manager_state
+        ;;
+      "GPU util:"*)
+        GPU_UTIL=$(prompt_default "GPU memory utilization" "${GPU_UTIL:-$(default_gpu_util)}") || continue
+        save_manager_state
+        ;;
+      "Batch tokens:"*)
+        MAX_BATCHED_TOKENS=$(prompt_default "Max batched tokens" "${MAX_BATCHED_TOKENS:-2048}") || continue
+        save_manager_state
+        ;;
+      "Max sequences:"*)
+        MAX_NUM_SEQS=$(prompt_default "Max concurrent sequences" "${MAX_NUM_SEQS:-1}") || continue
+        save_manager_state
+        ;;
+      "Spec decode:"*)
+        edit_speculative_decode_menu
+        save_manager_state
+        ;;
+      "Spec metrics:"*)
+        edit_spec_decode_metrics_menu
+        ;;
+      "Message type:"*)
+        edit_message_type_menu || continue
+        ;;
+      "Chat template:"*)
+        select_template_preset_menu
+        ;;
+      "Reasoning defaults:"*)
+        edit_reasoning_defaults_menu
+        ;;
+      "Tool calling:"*)
+        edit_tool_calling_menu
+        ;;
+      "Prefix cache:"*)
+        edit_prefix_cache_menu
+        ;;
+      "Disk KV cache:"*)
+        edit_disk_kv_cache_menu
+        ;;
+      "Advanced options")
+        edit_advanced_parameters || continue
+        save_manager_state
+        ;;
+      "Edit all fields")
+        edit_runtime_parameters || continue
+        ;;
+      "Return")
+        return 0
+        ;;
+    esac
+  done
+}
+
+normalize_mode() {
+  # Compatibility shim for older state files or scripts.
+  case "${MODE:-}" in
+    "")
+      MODE=fast
+      ;;
+    stable)
+      MODE=safe
+      ;;
+    speed)
+      MODE=normal
+      ;;
+  esac
+}
+
+select_mode_menu() {
+  normalize_mode
+  MODE=$(prompt_segmented "Launch mode" "${MODE:-fast}" safe normal fast aggressive) || return 0
+  save_manager_state
+}
+
+input_port_menu() {
+  local current answer
+  current=${PORT:-8000}
+
+  if ! is_tty; then
+    PORT="$current"
+    save_manager_state
+    return 0
+  fi
+
+  while true; do
+    answer=$(read_line_with_esc "Port [$current] (q to cancel, Esc to return): ") || return 0
+    case "${answer,,}" in
+      q|quit|exit)
+        return 0
+        ;;
+    esac
+    [[ -z "$answer" ]] && answer="$current"
+    if [[ "$answer" =~ ^[0-9]+$ ]] && (( answer >= 1 && answer <= 65535 )); then
+      PORT="$answer"
+      break
+    fi
+    echo "Please enter a port from 1 to 65535." >&2
+  done
+  save_manager_state
+}
+
+select_scope_menu() {
+  local selected
+  selected=$(prompt_segmented "Service scope" "$(current_scope_label)" "local only" "local + LAN") || return 0
+  if [[ "$selected" == "local + LAN" ]]; then
+    SERVICE_SCOPE=lan
+  else
+    SERVICE_SCOPE=local
+  fi
+  save_manager_state
+}
+
+show_status() {
+  if is_tty; then
+    clear >/dev/tty 2>/dev/null || true
+  fi
+  banner
+  echo "Service status:"
+  echo
+  mkdir -p "$LOG_DIR"
+  local found=0 pid_file pid name state cmd
+  while IFS= read -r pid_file; do
+    [[ -n "$pid_file" ]] || continue
+    found=1
+    name=$(basename "$pid_file" .pid)
+    pid=$(cat "$pid_file" 2>/dev/null || true)
+    if [[ -n "$pid" && -d "/proc/$pid" ]]; then
+      state="running"
+      cmd=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | sed 's/[[:space:]]*$//')
+    else
+      state="stale"
+      cmd="-"
+    fi
+    printf '  %-36s pid=%-8s %s\n' "$name" "${pid:-unknown}" "$state"
+    [[ "$cmd" != "-" ]] && printf '    %s\n' "$cmd"
+  done < <(find "$LOG_DIR" -maxdepth 1 -type f -name '*.pid' -print 2>/dev/null | sort)
+  if (( found == 0 )); then
+    echo "  No pid files found under $LOG_DIR."
+  fi
+  echo
+  pause_enter
+}
+
+show_launch_status() {
+  if is_tty; then
+    clear >/dev/tty 2>/dev/null || true
+  fi
+  banner
+  local info pid_file pid name
+  echo "Service status"
+  echo
+  echo "  Status:       START OK"
+  echo "  Served model: ${SERVED_NAME:-unknown}"
+  echo "  Model path:   ${MODEL_DIR:-unknown}"
+  echo "  GPU devices:  ${GPU_DEVICES:-${CUDA_VISIBLE_DEVICES:-unknown}}"
+  echo "  TP / PP:      TP${TP_SIZE:-1} x PP${PP_SIZE:-1}"
+  echo "  Rank layout:  $(format_tp_rank_groups "${GPU_DEVICES:-${CUDA_VISIBLE_DEVICES:-}}" "${TP_SIZE:-1}" || true)"
+  echo "  Mode:         ${MODE:-fast}"
+  echo "  Scope:        ${SERVICE_SCOPE:-local}"
+  echo "  Local API:    ${LAST_API_LOCAL:-http://127.0.0.1:${PORT:-8000}/v1}"
+  if [[ -n "${LAST_API_LAN:-}" ]]; then
+    echo "  LAN API:      $LAST_API_LAN"
+  fi
+  echo "  PID file:     ${LAST_PID_FILE:-unknown}"
+  echo "  Log file:     ${LAST_LOG_FILE:-unknown}"
+  if info=$(current_service_info); then
+    IFS=$'\t' read -r pid_file pid name <<< "$info"
+    render_kv_cache_status "$pid_file" "$pid" "$name" 13
+  fi
+  if [[ -n "${LAST_SMOKE_OUTPUT:-}" ]]; then
+    echo "  Smoke:        $LAST_SMOKE_OUTPUT"
+  fi
+  case "${LAST_PERF_STATUS:-}" in
+    completed)
+      echo "  Performance reference:"
+      echo "    Lane:      ${LAST_PERF_LABEL:-synthetic 4K/128, 3 sequential runs}"
+      echo "    Prefill:   mean ${LAST_PERF_PREFILL_MEAN:-n/a} tok/s | median ${LAST_PERF_PREFILL_MEDIAN:-n/a} tok/s"
+      echo "    Decode:    mean ${LAST_PERF_DECODE_MEAN:-n/a} tok/s | median ${LAST_PERF_DECODE_MEDIAN:-n/a} tok/s"
+      echo "    Long 32K/512: prefill ${LAST_PERF_LONG_PREFILL:-n/a} tok/s | decode ${LAST_PERF_LONG_DECODE:-n/a} tok/s"
+      ;;
+    skipped_prefix_cache)
+      echo "  Performance reference: skipped (legacy state; rerun the performance test)"
+      ;;
+    unavailable|failed)
+      echo "  Performance reference: ${LAST_PERF_NOTE:-unavailable}"
+      ;;
+  esac
+}
+
+show_startup_performance_report() {
+  local sample idx=1 prefill decode
+
+  [[ "${LAST_PERF_STATUS:-}" == "completed" ]] || return 0
+
+  echo
+  echo "Performance evaluation"
+  echo
+  echo "  Reference lane: ${LAST_PERF_LABEL:-synthetic 4K/128, 3 sequential runs}"
+  echo "  Prefix cache:   $(startup_performance_prefix_cache_label)"
+  echo "  Samples:"
+  IFS=';' read -r -a samples <<< "${LAST_PERF_SAMPLES:-}"
+  for sample in "${samples[@]}"; do
+    [[ -n "$sample" ]] || continue
+    IFS=',' read -r prefill decode <<< "$sample"
+    printf '    %d. prefill %s tok/s | decode %s tok/s\n' "$idx" "$prefill" "$decode"
+    ((idx++))
+  done
+  echo "  Aggregate:"
+  echo "    Prefill mean/median: ${LAST_PERF_PREFILL_MEAN:-n/a} / ${LAST_PERF_PREFILL_MEDIAN:-n/a} tok/s"
+  echo "    Decode  mean/median: ${LAST_PERF_DECODE_MEAN:-n/a} / ${LAST_PERF_DECODE_MEDIAN:-n/a} tok/s"
+  echo "    Long 32K/512:       prefill ${LAST_PERF_LONG_PREFILL:-n/a} / decode ${LAST_PERF_LONG_DECODE:-n/a} tok/s"
+  echo
+  echo "  Synthetic reference only; it is neither a quality test nor a capacity proof."
+  echo "  It does not change MAX_MODEL_LEN, GPU utilization, or KV-cache allocation."
+  echo "  Each completed request uses a unique synthetic prefix and releases its temporary KV blocks before the next run."
+}
+
+print_running_services() {
+  local pid_file pid name
+  [[ -d "$LOG_DIR" ]] || return 0
+  while IFS= read -r pid_file; do
+    [[ -n "$pid_file" ]] || continue
+    pid=$(cat "$pid_file" 2>/dev/null || true)
+    pid_is_running "$pid" || continue
+    name=$(pid_file_service_name "$pid_file")
+    printf '  %s pid=%s\n' "$name" "$pid"
+  done < <(find "$LOG_DIR" -maxdepth 1 -type f -name '*.pid' -print 2>/dev/null | sort)
+}
+
+clear_last_service_state() {
+  LAST_PID_FILE=""
+  LAST_LOG_FILE=""
+  LAST_API_LOCAL=""
+  LAST_API_LAN=""
+  LAST_SMOKE_OUTPUT=""
+  clear_startup_performance_state
+  save_manager_state
+}
+
+stop_pid_file() {
+  local pid_file=$1
+  local pid descendants
+  if [[ -f "${pid_file}.container" ]]; then
+    docker_stop_service "$pid_file"
+    return $?
+  fi
+  if [[ -f "${pid_file}.token" ]]; then
+    cleanup_cancelled_launch "$pid_file"
+    return $?
+  fi
+  pid=$(cat "$pid_file" 2>/dev/null || true)
+  if ! pid_is_running "$pid"; then
+    rm -f "$pid_file"
+    return 0
+  fi
+
+  descendants=$(collect_descendant_pids "$pid")
+
+  stop_pid_tree "$pid" || true
+  for _ in {1..20}; do
+    pid_is_running "$pid" || {
+      stop_recorded_pids "$descendants" || true
+      wait_recorded_pids_stopped "$descendants" 10 || true
+      stop_recorded_pids "$descendants" force || true
+      wait_recorded_pids_stopped "$descendants" 10 || true
+      cleanup_vllm_worker_residuals || true
+      rm -f "$pid_file" "${pid_file}.token"
+      return 0
+    }
+    sleep 0.5
+  done
+
+  stop_pid_tree "$pid" force || true
+  for _ in {1..20}; do
+    pid_is_running "$pid" || {
+      stop_recorded_pids "$descendants" force || true
+      wait_recorded_pids_stopped "$descendants" 10 || true
+      cleanup_vllm_worker_residuals force || true
+      rm -f "$pid_file" "${pid_file}.token"
+      return 0
+    }
+    sleep 0.5
+  done
+
+  return 1
+}
+
+collect_descendant_pids() {
+  local pid=${1:-}
+  local child
+
+  pid_is_running "$pid" || return 0
+  while read -r child; do
+    [[ -n "$child" ]] || continue
+    printf '%s\n' "$child"
+    collect_descendant_pids "$child"
+  done < <(pgrep -P "$pid" 2>/dev/null || true)
+}
+
+stop_recorded_pids() {
+  local pids=${1:-}
+  local mode=${2:-term}
+  local signal pid
+
+  signal=TERM
+  [[ "$mode" == "force" ]] && signal=KILL
+  while read -r pid; do
+    [[ -n "$pid" ]] || continue
+    pid_is_running "$pid" || continue
+    kill "-$signal" "$pid" 2>/dev/null || true
+  done <<<"$pids"
+}
+
+wait_recorded_pids_stopped() {
+  local pids=${1:-}
+  local attempts=${2:-20}
+  local pid any
+
+  for _ in $(seq 1 "$attempts"); do
+    any=0
+    while read -r pid; do
+      [[ -n "$pid" ]] || continue
+      pid_is_running "$pid" || continue
+      any=1
+      break
+    done <<<"$pids"
+    (( any == 0 )) && return 0
+    sleep 0.5
+  done
+  return 1
+}
+
+stop_pid_tree() {
+  local pid=${1:-}
+  local mode=${2:-term}
+  local pgid signal children child
+
+  pid_is_running "$pid" || return 0
+  signal=TERM
+  [[ "$mode" == "force" ]] && signal=KILL
+  children=$(pgrep -P "$pid" 2>/dev/null || true)
+  for child in $children; do
+    stop_pid_tree "$child" "$mode" || true
+  done
+
+  pgid=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d '[:space:]' || true)
+  if [[ -n "$pgid" && "$pgid" == "$pid" ]]; then
+    kill "-$signal" -- "-$pgid" 2>/dev/null || true
+  else
+    kill "-$signal" "$pid" 2>/dev/null || true
+  fi
+}
+
+cleanup_vllm_worker_residuals() {
+  local mode=${1:-term}
+  local signal owner pid user comm
+
+  signal=TERM
+  [[ "$mode" == "force" ]] && signal=KILL
+  owner=$(id -un)
+  while read -r pid user comm; do
+    [[ -n "$pid" && "$pid" != "$$" ]] || continue
+    [[ "$user" == "$owner" ]] || continue
+    case "$comm" in
+      VLLM::*|python)
+        ;;
+      *)
+        continue
+        ;;
+    esac
+    if [[ "$comm" != VLLM::* ]]; then
+      tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | grep -q 'multiprocessing.resource_tracker' || continue
+    fi
+    kill "-$signal" "$pid" 2>/dev/null || true
+  done < <(ps -eo pid=,user=,comm= 2>/dev/null)
+}
+
+cleanup_failed_launch() {
+  local pid_file=$1
+  if [[ -f "${pid_file}.container" ]]; then
+    docker_stop_service "$pid_file"
+  fi
+}
+
+launch_token_pids() {
+  local token=$1 entry="VLLM_LAUNCH_TOKEN=$1" environ pid
+  [[ -n "$token" ]] || return 0
+  for environ in /proc/[0-9]*/environ; do
+    pid=${environ#/proc/}
+    pid=${pid%/environ}
+    [[ "$pid" != "$$" ]] || continue
+    grep -zFxq -- "$entry" "$environ" 2>/dev/null && printf '%s\n' "$pid"
+  done
+  return 0
+}
+
+pid_is_active() {
+  local state
+  state=$(ps -o stat= -p "$1" 2>/dev/null) || return 1
+  [[ -n "$state" && "$state" != Z* ]]
+}
+
+managed_pid_is_active() {
+  local pid=$1 token=$2
+  pid_is_active "$pid" || return 1
+  [[ -z "$token" ]] || grep -zFxq -- "VLLM_LAUNCH_TOKEN=$token" "/proc/$pid/environ" 2>/dev/null
+}
+
+cleanup_cancelled_launch() {
+  local pid_file=$1 pid token descendants remaining attempts
+  if [[ -f "${pid_file}.container" ]]; then
+    docker_stop_service "$pid_file"
+    return $?
+  fi
+  [[ -f "$pid_file" ]] || return 0
+  pid=$(cat "$pid_file" 2>/dev/null || true)
+  token=$(cat "${pid_file}.token" 2>/dev/null || true)
+  descendants=""
+  if [[ "$pid" =~ ^[0-9]+$ ]] && managed_pid_is_active "$pid" "$token"; then
+    descendants=$(collect_descendant_pids "$pid")
+    stop_pid_tree "$pid" || true
+  fi
+  for ((attempts = 0; attempts < 10; attempts++)); do
+    remaining=$(launch_token_pids "$token")
+    [[ -n "$remaining" ]] || break
+    stop_recorded_pids "$remaining" || true
+    sleep 0.5
+  done
+  remaining=$(launch_token_pids "$token")
+  stop_recorded_pids "$remaining" force || true
+  stop_recorded_pids "$descendants" force || true
+  if [[ "$pid" =~ ^[0-9]+$ ]] && managed_pid_is_active "$pid" "$token"; then
+    stop_pid_tree "$pid" force || true
+  fi
+  sleep 0.5
+  remaining=$(launch_token_pids "$token")
+  if [[ -n "$remaining" ]] || {
+    [[ "$pid" =~ ^[0-9]+$ ]] && managed_pid_is_active "$pid" "$token"
+  }; then
+    printf 'ERROR: Startup cancellation left managed processes running; kept %s for retry.\n' "$pid_file" >&2
+    return 1
+  fi
+  rm -f "$pid_file" "${pid_file}.token"
+}
+
+stop_all_managed_services() {
+  local pid_file failed=0
+  [[ -d "$LOG_DIR" ]] || return 0
+  while IFS= read -r pid_file; do
+    [[ -n "$pid_file" ]] || continue
+    stop_pid_file "$pid_file" || failed=1
+  done < <(find "$LOG_DIR" -maxdepth 1 -type f -name '*.pid' -print 2>/dev/null | sort)
+  return "$failed"
+}
+
+confirm_restart_existing() {
+  local answer
+
+  current_service_info >/dev/null || return 0
+  if is_tty; then
+    clear >/dev/tty 2>/dev/null || true
+  fi
+  banner
+  echo "A managed vLLM service is already running:"
+  print_running_services
+  echo
+  answer=$(read_line_with_esc "Restart it with the current profile/config? [y/N]: ") || return 1
+  case "$answer" in
+    y|Y)
+      echo "Stopping existing managed service..."
+      stop_all_managed_services || {
+        echo "Existing service did not stop cleanly. Use item 9 to inspect/stop it."
+        return 1
+      }
+      clear_last_service_state
+      echo "Existing service stopped."
+      return 0
+      ;;
+    *)
+      echo "Restart cancelled."
+      return 1
+      ;;
+  esac
+}
+
+show_logs() {
+  if is_tty; then
+    clear >/dev/tty 2>/dev/null || true
+  fi
+  banner
+  echo "Recent logs:"
+  echo
+  mkdir -p "$LOG_DIR"
+  local logs=() selected log_file
+  mapfile -t logs < <(find "$LOG_DIR" -maxdepth 1 -type f -name '*.log' -printf '%T@ %f\n' 2>/dev/null | sort -nr | awk '{print $2}' | head -n 20)
+  if ((${#logs[@]} == 0)); then
+    echo "No logs found under $LOG_DIR."
+    echo
+    pause_enter
+    return 0
+  fi
+  selected=$(menu_select "Log file" "${logs[0]}" "${logs[@]}") || return 0
+  log_file="$LOG_DIR/$selected"
+  clear >/dev/tty 2>/dev/null || true
+  banner
+  echo "Log: $log_file"
+  echo
+  tail -n "${LOG_TAIL_LINES:-120}" "$log_file" || true
+  echo
+  pause_enter
+}
+
+stop_service() {
+  if is_tty; then
+    clear >/dev/tty 2>/dev/null || true
+  fi
+  banner
+  mkdir -p "$LOG_DIR"
+  local pid_files=() target_pids=() choices=() seen_pids=() pid_file selected pid answer cmd port served_name
+  while IFS= read -r pid_file; do
+    [[ -n "$pid_file" ]] || continue
+    pid=$(cat "$pid_file" 2>/dev/null || true)
+    if [[ -n "$pid" && -d "/proc/$pid" ]]; then
+      pid_files+=("$pid_file")
+      target_pids+=("$pid")
+      seen_pids+=("$pid")
+      choices+=("$(basename "$pid_file" .pid) pid=$pid")
+    fi
+  done < <(find "$LOG_DIR" -maxdepth 1 -type f -name '*.pid' -print 2>/dev/null | sort)
+  while IFS= read -r pid; do
+    [[ -n "$pid" && "$pid" != "$$" ]] || continue
+    if ((${#seen_pids[@]} > 0)) && printf '%s\n' "${seen_pids[@]}" | grep -qx "$pid"; then
+      continue
+    fi
+    cmd=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)
+    [[ "$cmd" == *"vllm.entrypoints.openai.api_server"* ]] || continue
+    port=$(pid_arg_value "$pid" --port 2>/dev/null || true)
+    served_name=$(pid_arg_value "$pid" --served-model-name 2>/dev/null || true)
+    pid_files+=("")
+    target_pids+=("$pid")
+    choices+=("orphan-vllm ${served_name:-unknown} port=${port:-unknown} pid=$pid")
+  done < <(pgrep -f 'vllm.entrypoints.openai.api_server' 2>/dev/null || true)
+  if ((${#choices[@]} == 0)); then
+    while read -r pid user comm; do
+      [[ -n "$pid" && "$pid" != "$$" ]] || continue
+      [[ "$user" == "$(id -un)" ]] || continue
+      if [[ "$comm" != VLLM::* ]]; then
+        tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | grep -q 'multiprocessing.resource_tracker' || continue
+      fi
+      pid_files+=("")
+      target_pids+=("$pid")
+      choices+=("orphan-vllm-worker ${comm:-unknown} pid=$pid")
+    done < <(ps -eo pid=,user=,comm= 2>/dev/null)
+  fi
+  if ((${#choices[@]} == 0)); then
+    echo "No running services found from pid files or vLLM process scan."
+    echo
+    pause_enter
+    return 0
+  fi
+  selected=$(menu_select "Stop service" "${choices[0]}" "${choices[@]}") || return 0
+  local index=-1
+  for i in "${!choices[@]}"; do
+    if [[ "${choices[$i]}" == "$selected" ]]; then
+      index=$i
+      break
+    fi
+  done
+  (( index >= 0 )) || return 0
+  pid_file="${pid_files[$index]}"
+  pid="${target_pids[$index]}"
+  if [[ -z "$pid" || ! -d "/proc/$pid" ]]; then
+    echo "Service is no longer running."
+    [[ -n "$pid_file" ]] && rm -f "$pid_file"
+    pause_enter
+    return 0
+  fi
+  answer=$(read_line_with_esc "Stop $selected? [y/N]: ") || {
+    echo "Stop cancelled."
+    echo
+    pause_enter
+    return 0
+  }
+  case "$answer" in
+    y|Y)
+      if [[ -n "$pid_file" ]]; then
+        stop_pid_file "$pid_file"
+      else
+        stop_pid_tree "$pid" || true
+        sleep 1
+        stop_pid_tree "$pid" force || true
+      fi
+      cleanup_vllm_worker_residuals || true
+      sleep 1
+      cleanup_vllm_worker_residuals force || true
+      if ! pid_is_running "$pid"; then
+        if [[ "${LAST_PID_FILE:-}" == "$pid_file" ]]; then
+          clear_last_service_state
+        fi
+        echo "Stopped."
+      else
+        echo "Stop requested, but the process is still running."
+      fi
+      ;;
+    *)
+      echo "Stop cancelled."
+      ;;
+  esac
+  echo
+  pause_enter
+}
+
+model_family_from_config() {
+  local config_file=${1%/}/config.json
+  [[ -f "$config_file" ]] || return 1
+
+  python3 - "$config_file" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as config_stream:
+        config = json.load(config_stream)
+except (OSError, json.JSONDecodeError):
+    raise SystemExit(1)
+
+identifiers = [config.get("model_type", "")]
+identifiers.extend(config.get("architectures") or [])
+text_config = config.get("text_config")
+if isinstance(text_config, dict):
+    identifiers.append(text_config.get("model_type", ""))
+normalized = " ".join(str(value).lower().replace("-", "_") for value in identifiers)
+
+if "deepseek_v41" in normalized or "deepseekv41" in normalized:
+    print("deepseek_v41")
+elif "qwen4_moe" in normalized or "qwen4moe" in normalized:
+    print("qwen4_moe")
+elif "qwen4" in normalized:
+    print("qwen4")
+elif "qwen3_5_moe" in normalized or "qwen3_5moe" in normalized:
+    print("qwen35moe")
+elif "qwen3_5" in normalized or "qwen3.5" in normalized:
+    print("qwen35")
+elif "gemma4" in normalized:
+    print("gemma4")
+elif "inkling2" in normalized or "inkling_2" in normalized:
+    print("inkling2")
+elif "qwen" in normalized:
+    print("qwen")
+else:
+    raise SystemExit(1)
+PY
+}
+
+guess_model_family() {
+  local dir=${1:-}
+  local dir_l=${dir,,}
+  local detected
+
+  detected=$(model_family_from_config "$dir" 2>/dev/null || true)
+  if [[ -n "$detected" ]]; then
+    printf '%s\n' "$detected"
+    return 0
+  fi
+
+  case "$dir_l" in
+    *qwen4*|*flash-next*|*flash_next*) echo qwen4 ;;
+    *qwen*moe*|*moe*qwen*) echo qwen35moe ;;
+    *qwen3.5*|*qwen3_5*|*qwen35*|*qwen3.6*|*qwen36*) echo qwen35 ;;
+    *gemma*) echo gemma4 ;;
+    *inkling-2*|*inkling2*) echo inkling2 ;;
+    *deepseek*v4.1*|*deepseek*v41*) echo deepseek_v41 ;;
+    *) echo qwen ;;
+  esac
+}
+
+guess_quantization() {
+  local dir=${1,,}
+  if [[ "${MODEL_FAMILY:-}" == qwen4_moe && -r "$1/config.json" ]]; then
+    python3 - "$1/config.json" <<'PY_QUANT'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    config = json.load(stream)
+quant = config.get("quantization_config") or config.get("text_config", {}).get("quantization_config") or {}
+method = quant.get("quant_method")
+if method == "modelopt" and quant.get("quant_algo") == "MIXED_PRECISION":
+    method = "modelopt_mixed"
+if method in {"fp8", "modelopt", "modelopt_mixed"} or (
+    method == "compressed-tensors"
+    and quant.get("provider") == "auto-round"
+    and quant.get("format") == "pack-quantized"
+):
+    print(method)
+PY_QUANT
+  elif [[ "$dir" == *fp8* ]]; then
+    echo fp8
+  elif [[ "$dir" == *gptq* ]]; then
+    echo gptq_marlin
+  elif [[ "$dir" == *awq* ]]; then
+    echo awq_marlin
+  elif [[ "$dir" == *quark* ]]; then
+    echo quark
+  else
+    echo ""
+  fi
+}
+
+guess_precision_scheme() {
+  local dir=${1:-${MODEL_DIR:-}}
+  local quantization=${2:-${QUANTIZATION:-$(guess_quantization "$dir")}}
+  dir=${dir,,}
+
+  if [[ "$dir" == *w8a8* || "$quantization" == "quark" ]]; then
+    echo W8A8
+  elif [[ "$dir" == *nvfp4* || "$dir" == *mxfp4* ]]; then
+    echo W4A16
+  elif [[ "$dir" == *fp8* || "$quantization" == "fp8" ]]; then
+    echo W8A16
+  elif [[ "$dir" == *w8a16* || "$dir" == *int8* ]]; then
+    echo W8A16
+  elif [[ "$dir" == *w4a16* || "$dir" == *int4* || "$dir" == *4bit* || "$dir" == *awq* ]]; then
+    echo W4A16
+  elif [[ "$quantization" == "awq_marlin" || "$quantization" == "gptq_marlin" ]]; then
+    echo W4A16
+  else
+    echo auto
+  fi
+}
+
+default_context_tokens() {
+  local quantization=${QUANTIZATION:-$(guess_quantization "${MODEL_DIR:-}")}
+  if [[ "$quantization" == "fp8" ]]; then
+    echo 102400
+  elif [[ "$quantization" == "quark" ]]; then
+    echo 8192
+  else
+    echo 131072
+  fi
+}
+
+default_gpu_util() {
+  local quantization=${QUANTIZATION:-$(guess_quantization "${MODEL_DIR:-}")}
+  if [[ "$quantization" == "fp8" ]]; then
+    echo 0.92
+  else
+    echo 0.90
+  fi
+}
+
+set_derived_default() {
+  local key=$1
+  local value=$2
+  config_key_has_explicit_value "$key" && return 0
+  if [[ -n "${!key+x}" && -n "${!key}" ]]; then
+    return 0
+  fi
+  printf -v "$key" '%s' "$value"
+  export "$key"
+}
+
+apply_mode() {
+  normalize_mode
+  case "$MODE" in
+    normal|fast|aggressive)
+      set_derived_default ENFORCE_EAGER 0
+      set_derived_default DISABLE_LOG_STATS 1
+      ;;
+    safe)
+      set_derived_default ENFORCE_EAGER 1
+      ;;
+  esac
+}
+
+build_generated_speculative_config() {
+  local method=$1
+  local tokens=$2
+  local backend=${3:-}
+  local use_local_argmax=${4:-0}
+  local kv_cache_dtype=${SPECULATIVE_KV_CACHE_DTYPE:-}
+  local draft_sample_method=${5:-greedy}
+
+  python3 - "$method" "$tokens" "${SPECULATIVE_MODEL:-}" \
+    "${SPECULATIVE_DRAFT_TP_SIZE:-}" "${SPECULATIVE_MAX_MODEL_LEN:-}" \
+    "$backend" "${SPECULATIVE_DISABLE_PADDED_DRAFTER_BATCH:-0}" "$use_local_argmax" "$kv_cache_dtype" "$draft_sample_method" "${FLASH_NEXT_ROUTE:-}" "${TP_SIZE:-}" <<'PY'
+import json
+import sys
+
+method, tokens, model, draft_tp, max_model_len, backend, disable_padded, use_local_argmax, kv_cache_dtype, draft_sample_method, flash_next_route, tp = sys.argv[1:]
+
+cfg = {
+    "method": method,
+    "num_speculative_tokens": int(tokens),
+}
+if method == "dflash":
+    if flash_next_route:
+        cfg["draft_tensor_parallel_size"] = int(draft_tp or tp)
+        cfg["draft_decode_context_parallel_size"] = 1
+        cfg["draft_load_config"] = {"load_format": "safetensors"}
+    if model:
+        cfg["model"] = model
+    if draft_tp:
+        cfg["draft_tensor_parallel_size"] = int(draft_tp)
+    if max_model_len:
+        cfg["max_model_len"] = int(max_model_len)
+    if backend:
+        cfg["attention_backend"] = backend
+    if kv_cache_dtype:
+        cfg["kv_cache_dtype"] = kv_cache_dtype
+    if draft_sample_method:
+        cfg["draft_sample_method"] = draft_sample_method
+    if disable_padded in {"1", "true", "True", "yes", "on"}:
+        cfg["disable_padded_drafter_batch"] = True
+elif method == "dspark":
+    cfg["draft_sample_method"] = draft_sample_method
+    if model:
+        cfg["model"] = model
+if use_local_argmax in {"1", "true", "True", "yes", "on"}:
+    cfg["use_local_argmax_reduction"] = True
+
+print(json.dumps(cfg, separators=(",", ":")))
+PY
+}
+
+validate_speculative_route() {
+  local method tokens backend json_status draft_sample_method
+
+  if [[ -n "${SPECULATIVE_CONFIG:-}" ]]; then
+    if [[ -n "${SPECULATIVE_METHOD:-}" || -n "${SPECULATIVE_TOKENS:-}" || -n "${SPECULATIVE_DRAFT_TP_SIZE:-}" || -n "${SPECULATIVE_MAX_MODEL_LEN:-}" || -n "${SPECULATIVE_ATTENTION_BACKEND:-}" || -n "${SPECULATIVE_KV_CACHE_DTYPE:-}" || -n "${SPECULATIVE_DRAFT_SAMPLE_METHOD:-}" ]] || config_key_has_explicit_value SPECULATIVE_DISABLE_PADDED_DRAFTER_BATCH || config_key_has_explicit_value SPECULATIVE_USE_LOCAL_ARGMAX_REDUCTION || ([[ "${MTP_K:-0}" =~ ^[0-9]+$ ]] && (( MTP_K > 0 ))); then
+      echo "ERROR: SPECULATIVE_CONFIG must not be mixed with shortcut speculative fields or MTP_K." >&2
+      return 1
+    fi
+    json_config_field "$SPECULATIVE_CONFIG" method >/dev/null 2>&1
+    json_status=$?
+    if (( json_status == 2 )); then
+      echo "ERROR: SPECULATIVE_CONFIG is not valid JSON." >&2
+      return 1
+    fi
+    draft_sample_method=$(effective_speculative_draft_sample_method)
+    case "$draft_sample_method" in
+      greedy|probabilistic) ;;
+      *)
+        echo "ERROR: DFlash draft sample method must be greedy or probabilistic, got $draft_sample_method." >&2
+        return 1
+        ;;
+    esac
+    return 0
+  fi
+
+  draft_sample_method=$(effective_speculative_draft_sample_method)
+  case "$draft_sample_method" in
+    greedy|probabilistic) ;;
+    *)
+      echo "ERROR: DFlash draft sample method must be greedy or probabilistic, got $draft_sample_method." >&2
+      return 1
+      ;;
+  esac
+
+  method=$(effective_speculative_method)
+  tokens=$(effective_speculative_tokens)
+
+  if [[ -z "$method" ]]; then
+    if [[ -n "${SPECULATIVE_TOKENS:-}" || -n "${SPECULATIVE_DRAFT_TP_SIZE:-}" || -n "${SPECULATIVE_MAX_MODEL_LEN:-}" || -n "${SPECULATIVE_ATTENTION_BACKEND:-}" || -n "${SPECULATIVE_KV_CACHE_DTYPE:-}" || -n "${SPECULATIVE_DRAFT_SAMPLE_METHOD:-}" ]] || config_key_has_explicit_value SPECULATIVE_DISABLE_PADDED_DRAFTER_BATCH || config_key_has_explicit_value SPECULATIVE_USE_LOCAL_ARGMAX_REDUCTION; then
+      echo "ERROR: speculative fields were set but SPECULATIVE_METHOD is missing." >&2
+      echo "       Use SPECULATIVE_METHOD=mtp|dflash|dspark or provide SPECULATIVE_CONFIG." >&2
+      return 1
+    fi
+    return 0
+  fi
+
+  if [[ "$method" == "none" ]]; then
+    if [[ "$tokens" != "0" ]]; then
+      echo "ERROR: SPECULATIVE_METHOD=none requires SPECULATIVE_TOKENS=0." >&2
+      return 1
+    fi
+    return 0
+  fi
+
+  case "$method" in
+    mtp|dflash)
+      ;;
+    dspark)
+      if [[ "${MODEL_FAMILY:-}" != inkling2 && "${MODEL_FAMILY:-}" != deepseek_v41 ]]; then
+        echo "ERROR: the DSpark shortcut requires Inkling 2 Mini or DeepSeek V4.1 Coder." >&2
+        return 1
+      fi
+      ;;
+    *)
+      echo "ERROR: SPECULATIVE_METHOD=$method is not supported by launcher shortcuts." >&2
+      echo "       Use SPECULATIVE_CONFIG for advanced speculative methods." >&2
+      return 1
+      ;;
+  esac
+
+  if [[ ! "$tokens" =~ ^[0-9]+$ ]] || (( tokens <= 0 )); then
+    echo "ERROR: speculative decoding requires a positive speculative token count." >&2
+    echo "       Set SPECULATIVE_TOKENS or MTP_K." >&2
+    return 1
+  fi
+
+  if [[ "$method" == "mtp" ]]; then
+    if [[ -n "${SPECULATIVE_DRAFT_TP_SIZE:-}" || -n "${SPECULATIVE_MAX_MODEL_LEN:-}" || -n "${SPECULATIVE_ATTENTION_BACKEND:-}" || -n "${SPECULATIVE_KV_CACHE_DTYPE:-}" ]] || config_key_has_explicit_value SPECULATIVE_DISABLE_PADDED_DRAFTER_BATCH; then
+      echo "ERROR: MTP launcher shortcut must not set DFlash-only speculative fields." >&2
+      echo "       Clear draft-* fields or switch SPECULATIVE_METHOD=dflash." >&2
+      return 1
+    fi
+  fi
+
+  if [[ "$method" == "dflash" && "${MTP_K:-0}" =~ ^[0-9]+$ ]] && (( MTP_K > 0 )); then
+    echo "ERROR: DFlash launcher shortcut must not be combined with MTP_K." >&2
+    echo "       Clear MTP_K and use SPECULATIVE_TOKENS for DFlash." >&2
+    return 1
+  fi
+
+  if [[ -n "${SPECULATIVE_DRAFT_TP_SIZE:-}" ]] && \
+     ([[ ! "${SPECULATIVE_DRAFT_TP_SIZE:-}" =~ ^[0-9]+$ ]] || (( SPECULATIVE_DRAFT_TP_SIZE <= 0 ))); then
+    echo "ERROR: SPECULATIVE_DRAFT_TP_SIZE must be a positive integer." >&2
+    return 1
+  fi
+
+  if [[ -n "${SPECULATIVE_MAX_MODEL_LEN:-}" ]] && \
+     ([[ ! "${SPECULATIVE_MAX_MODEL_LEN:-}" =~ ^[0-9]+$ ]] || (( SPECULATIVE_MAX_MODEL_LEN <= 0 ))); then
+    echo "ERROR: SPECULATIVE_MAX_MODEL_LEN must be a positive integer." >&2
+    return 1
+  fi
+
+  if [[ "$method" == "dflash" && -z "${SPECULATIVE_MODEL:-}" ]]; then
+    echo "ERROR: DFlash launcher shortcut requires SPECULATIVE_MODEL." >&2
+    return 1
+  fi
+
+  backend=$(default_speculative_attention_backend)
+  if [[ -n "$backend" ]]; then
+    set_derived_default SPECULATIVE_ATTENTION_BACKEND "$backend"
+  fi
+}
+
+apply_speculative_runtime_defaults() {
+  local method tokens
+
+  method=$(effective_speculative_method)
+  case "$method" in
+    none|"")
+      set_derived_default SPECULATIVE_METHOD none
+      set_derived_default SPECULATIVE_TOKENS 0
+      if ! config_key_has_explicit_value MTP_K; then
+        MTP_K=0
+        export MTP_K
+      fi
+      ;;
+    mtp)
+      tokens=$(effective_speculative_tokens)
+      [[ "$tokens" =~ ^[1-9][0-9]*$ ]] || tokens=3
+      set_derived_default SPECULATIVE_TOKENS "$tokens"
+      if ! config_key_has_explicit_value MTP_K; then
+        MTP_K=$tokens
+        export MTP_K
+      fi
+      ;;
+    dflash)
+      tokens=$(effective_speculative_tokens)
+      [[ "$tokens" =~ ^[1-9][0-9]*$ ]] || tokens=7
+      set_derived_default SPECULATIVE_TOKENS "$tokens"
+      if ! config_key_has_explicit_value MTP_K; then
+        MTP_K=0
+        export MTP_K
+      fi
+      set_derived_default SPECULATIVE_ATTENTION_BACKEND TRITON_ATTN
+      set_derived_default SPECULATIVE_KV_CACHE_DTYPE float16
+      set_derived_default PER_REQUEST_SPEC_DECODE_METRICS detailed
+      if [[ "${MAX_NUM_SEQS:-1}" =~ ^[1-9][0-9]*$ ]] && (( MAX_NUM_SEQS > 1 )) && [[ -z "${FLASH_NEXT_ROUTE:-}" ]]; then
+        if [[ "${TP_SIZE:-1}" =~ ^[1-9][0-9]*$ ]] && (( TP_SIZE >= 4 )); then
+          set_derived_default LONG_PREFILL_TOKEN_THRESHOLD 512
+        else
+          set_derived_default LONG_PREFILL_TOKEN_THRESHOLD 2560
+        fi
+      fi
+      ;;
+  esac
+}
+
+validate_spec_decode_metrics() {
+  case "${PER_REQUEST_SPEC_DECODE_METRICS:-none}" in
+    none|summary|detailed) ;;
+    *)
+      echo "ERROR: PER_REQUEST_SPEC_DECODE_METRICS must be none, summary, or detailed." >&2
+      return 1
+      ;;
+  esac
+}
+
+validate_mode_kv_policy() {
+  normalize_mode
+  case "$MODE" in
+    safe|normal|fast|aggressive)
+      ;;
+    *)
+      echo "ERROR: MODE must be safe, normal, fast, or aggressive." >&2
+      return 1
+      ;;
+  esac
+}
+
+set_sm75_runtime_env() {
+  HF_ACTIVE_ENDPOINT=""
+  HF_ROUTE_MODE_ACTIVE=""
+  export CUDA_VISIBLE_DEVICES="$GPU_DEVICES"
+  export CUDA_DEVICE_ORDER=${CUDA_DEVICE_ORDER:-PCI_BUS_ID}
+  export PYTHONUNBUFFERED=1
+  if is_docker_tp4_t10_qwen_profile && [[ -z "${PYTORCH_ALLOC_CONF:-}" ]]; then
+    export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
+  fi
+  if [[ -n "${KV_DISK_CACHE_DIR:-}" ]]; then
+    export PYTHONHASHSEED=0
+  fi
+}
+
+build_args() {
+  local host_arg=$1
+  local custom_all_reduce_mode dtype=half
+  local mm_processor_kwargs=${MM_PROCESSOR_KWARGS:-}
+  if [[ "$MODEL_FAMILY" == inkling2 ]]; then
+    dtype=bfloat16
+  fi
+
+  VLLM_ARGS=(
+    --host "$host_arg"
+    --port "$PORT"
+    --model "$MODEL_DIR"
+    --served-model-name "$SERVED_NAME"
+    --dtype "$dtype"
+    --tensor-parallel-size "${TP_SIZE:-2}"
+    --generation-config "${GENERATION_CONFIG:-auto}"
+    --gpu-memory-utilization "$GPU_UTIL"
+    --max-model-len "$MAX_MODEL_LEN"
+    --enable-chunked-prefill
+    --max-num-seqs "$MAX_NUM_SEQS"
+    --max-num-batched-tokens "$MAX_BATCHED_TOKENS"
+  )
+
+  if [[ "$MODEL_FAMILY" == deepseek_v41 ]]; then
+    local loader_config
+    case "${DEEPSEEK_MARLIN:-1}" in
+      0|1) ;;
+      *) die "DEEPSEEK_MARLIN must be 0 or 1" ;;
+    esac
+    loader_config=$(python3 -c 'import json, sys; print(json.dumps({"gguf_file": sys.argv[1], "marlin": sys.argv[2] == "1"}))' \
+      "$GGUF_FILE" "${DEEPSEEK_MARLIN:-1}") || return 1
+    VLLM_ARGS+=(--enable-expert-parallel --load-format deepseek_v41_gguf
+      --model-loader-extra-config "$loader_config" --kernel-config.enable_jit_warmup=false)
+    if [[ -n "${KV_CACHE_MIB:-}" ]]; then
+      VLLM_ARGS+=(--kv-cache-memory-bytes "$((KV_CACHE_MIB * 1024 * 1024))")
+    fi
+  fi
+  if [[ "$MODEL_FAMILY" == qwen4_moe ]]; then
+    VLLM_ARGS+=(--trust-remote-code --moe-backend marlin --kernel-config.enable_jit_warmup=false)
+  fi
+  if [[ "${QWEN_FLASH_HAS_PLE:-0}" == 1 ]]; then
+    case "$RESOLVED_PLE_PLACEMENT" in
+      ssd) VLLM_ARGS+=(--engram-config '{"disk_offload":true}') ;;
+      ram) VLLM_ARGS+=(--engram-config '{"cpu_offload":true,"disk_offload":false}') ;;
+    esac
+  fi
+  if [[ -n "${DECODE_CONTEXT_PARALLEL_SIZE:-}" ]]; then
+    VLLM_ARGS+=(--decode-context-parallel-size "$DECODE_CONTEXT_PARALLEL_SIZE")
+  fi
+  if [[ -n "${FLASH_NEXT_ROUTE:-}" ]]; then
+    local dcp_size=2
+    if [[ "$FLASH_NEXT_ROUTE" == gguf && "$TP_SIZE" == 2 ]]; then
+      dcp_size=1
+    fi
+    VLLM_ARGS+=(
+      --decode-context-parallel-size "$dcp_size"
+      --kv-cache-memory-bytes "$((KV_CACHE_MIB * 1024 * 1024))"
+      --mm-processor-cache-gb 0
+    )
+    mm_processor_kwargs=${mm_processor_kwargs:-'{"size":{"shortest_edge":50176,"longest_edge":50176}}'}
+    if [[ "$FLASH_NEXT_ROUTE" == nvfp4 ]]; then
+      VLLM_ARGS+=(--moe-backend marlin)
+    else
+      VLLM_ARGS+=(--gguf-file "$GGUF_FILE" --gguf-mm-proj "$GGUF_MM_PROJ")
+      VLLM_ARGS+=(--gguf-qsa-cpu-gib "${GGUF_QSA_CPU_GIB:-0}"
+        --gguf-qsa-gpu-mib "${GGUF_QSA_GPU_MIB:-0}"
+        --gguf-expert-cpu-gib "${GGUF_EXPERT_CPU_GIB:-0}"
+        --gguf-expert-cache-slots "${GGUF_EXPERT_CACHE_SLOTS:-0}")
+    fi
+  fi
+  if [[ -n "${FLASH_NEXT_ROUTE:-}" || "${MODEL_FAMILY:-}" == inkling2 ||
+        ( "${MODEL_FAMILY:-}" == qwen4_moe && "$TP_SIZE" == 2 ) ]] ||
+     { [[ -z "${KV_DISK_CACHE_DIR:-}" ]] && is_docker_tp4_t10_qwen_profile; }; then
+    VLLM_ARGS+=(--no-enable-extensible-kv-cache)
+  fi
+
+  if [[ -n "${API_ALLOWED_ORIGINS:-}" ]]; then
+    VLLM_ARGS+=(--allowed-origins "$API_ALLOWED_ORIGINS")
+  fi
+
+  if [[ -n "${LONG_PREFILL_TOKEN_THRESHOLD:-}" ]]; then
+    VLLM_ARGS+=(--long-prefill-token-threshold "$LONG_PREFILL_TOKEN_THRESHOLD")
+  fi
+
+  [[ -n "${PP_SIZE:-}" ]] && VLLM_ARGS+=(--pipeline-parallel-size "$PP_SIZE")
+
+  [[ -n "${QUANTIZATION:-}" ]] && VLLM_ARGS+=(--quantization "$QUANTIZATION")
+  [[ -n "${KV_CACHE_DTYPE:-}" ]] && VLLM_ARGS+=(--kv-cache-dtype "$KV_CACHE_DTYPE")
+  [[ -n "${MAMBA_CACHE_MODE:-}" ]] && VLLM_ARGS+=(--mamba-cache-mode "$MAMBA_CACHE_MODE")
+  [[ "${ENFORCE_EAGER:-0}" == "1" ]] && VLLM_ARGS+=(--enforce-eager)
+  [[ "${NO_ASYNC_SCHEDULING:-0}" == "1" ]] && VLLM_ARGS+=(--no-async-scheduling)
+  [[ "${DISABLE_HYBRID_KV_CACHE_MANAGER:-0}" == "1" ]] && VLLM_ARGS+=(--disable-hybrid-kv-cache-manager)
+  case "$(current_prefix_cache_label)" in
+    disabled) VLLM_ARGS+=(--no-enable-prefix-caching) ;;
+    enabled)
+      VLLM_ARGS+=(--enable-prefix-caching)
+      if [[ "$MODEL_FAMILY" == deepseek_v41 ]]; then
+        VLLM_ARGS+=(--no-swa-bounded-replay --prefix-cache-retention-interval "$MAX_BATCHED_TOKENS")
+      fi
+      ;;
+  esac
+  if [[ -n "${KV_DISK_CACHE_DIR:-}" ]]; then
+    VLLM_ARGS+=(--kv-transfer-config "$(disk_kv_transfer_config)")
+  fi
+  [[ "${ENABLE_PROMPT_TOKENS_DETAILS:-1}" == "1" ]] && VLLM_ARGS+=(--enable-prompt-tokens-details)
+  [[ "$MODEL_FAMILY" == deepseek_v41 || "${LANGUAGE_MODEL_ONLY:-0}" == "1" ]] && VLLM_ARGS+=(--language-model-only)
+  [[ "${SKIP_MM_PROFILING:-0}" == "1" ]] && VLLM_ARGS+=(--skip-mm-profiling)
+  if [[ -n "${CUSTOM_ALL_REDUCE_MODE:-}" ]]; then
+    custom_all_reduce_mode=$(normalize_custom_all_reduce_mode "$CUSTOM_ALL_REDUCE_MODE") || return 1
+    [[ "$custom_all_reduce_mode" == "off" ]] && VLLM_ARGS+=(--disable-custom-all-reduce)
+  elif [[ "${DISABLE_CUSTOM_ALL_REDUCE:-0}" == "1" ]]; then
+    VLLM_ARGS+=(--disable-custom-all-reduce)
+  fi
+  [[ "${DISABLE_LOG_STATS:-0}" == "1" ]] && VLLM_ARGS+=(--disable-log-stats)
+  [[ -n "${ATTENTION_BACKEND:-}" ]] && VLLM_ARGS+=(--attention-backend "$ATTENTION_BACKEND")
+  if [[ -n "${REASONING_PARSER:-}" ]] && ! reasoning_parser_is_disabled; then
+    VLLM_ARGS+=(--reasoning-parser "$REASONING_PARSER")
+  fi
+  [[ -n "${DEFAULT_CHAT_TEMPLATE_KWARGS:-}" ]] && VLLM_ARGS+=(--default-chat-template-kwargs "$DEFAULT_CHAT_TEMPLATE_KWARGS")
+  [[ -n "${TOOL_PARSER_PLUGIN:-}" ]] && VLLM_ARGS+=(--tool-parser-plugin "$TOOL_PARSER_PLUGIN")
+  [[ -n "${TOOL_CALL_PARSER:-}" ]] && VLLM_ARGS+=(--tool-call-parser "$TOOL_CALL_PARSER")
+  [[ "${ENABLE_AUTO_TOOL_CHOICE:-0}" == "1" ]] && VLLM_ARGS+=(--enable-auto-tool-choice)
+  [[ -n "${ADDITIONAL_CONFIG_JSON:-}" ]] && VLLM_ARGS+=(--additional-config "$ADDITIONAL_CONFIG_JSON")
+  [[ -n "${HF_OVERRIDES_JSON:-}" ]] && VLLM_ARGS+=(--hf-overrides "$HF_OVERRIDES_JSON")
+
+  if [[ -n "${MM_LIMIT_JSON:-}" ]]; then
+    VLLM_ARGS+=(--limit-mm-per-prompt "$MM_LIMIT_JSON")
+  elif [[ "$MODEL_FAMILY" == gemma* ]]; then
+    VLLM_ARGS+=(--limit-mm-per-prompt '{"image":0,"video":0,"audio":0}')
+  fi
+  if [[ -n "$mm_processor_kwargs" ]]; then
+    VLLM_ARGS+=(--mm-processor-kwargs "$mm_processor_kwargs")
+  fi
+
+  if [[ "$MODEL_FAMILY" == qwen* && -z "${ADDITIONAL_CONFIG_JSON:-}" ]]; then
+    VLLM_ARGS+=(--additional-config '{"gdn_prefill_backend":"flashqla_legacy"}')
+  fi
+
+  if [[ -n "${CHAT_TEMPLATE_PRESET:-}" ]]; then
+    local resolved_template
+    if resolved_template=$(resolve_template_file "$CHAT_TEMPLATE_PRESET"); then
+      CHAT_TEMPLATE_FILE="$resolved_template"
+    fi
+  fi
+  [[ -n "${CHAT_TEMPLATE_FILE:-}" ]] && VLLM_ARGS+=(--chat-template "$CHAT_TEMPLATE_FILE")
+
+  local spec_method spec_tokens generated_speculative_config
+  spec_method=$(effective_speculative_method)
+  spec_tokens=$(effective_speculative_tokens)
+  if [[ "$spec_tokens" =~ ^[0-9]+$ ]] && (( spec_tokens > 0 )) && \
+     [[ -n "${PER_REQUEST_SPEC_DECODE_METRICS:-}" && "${PER_REQUEST_SPEC_DECODE_METRICS:-}" != "none" ]]; then
+    VLLM_ARGS+=(--per-request-spec-decode-metrics "$PER_REQUEST_SPEC_DECODE_METRICS")
+  fi
+  if [[ -n "${SPECULATIVE_CONFIG:-}" ]]; then
+    VLLM_ARGS+=(--speculative-config "$SPECULATIVE_CONFIG")
+  elif [[ -n "$spec_method" && "$spec_tokens" =~ ^[0-9]+$ ]] && (( spec_tokens > 0 )); then
+    generated_speculative_config=$(build_generated_speculative_config \
+      "$spec_method" "$spec_tokens" "$(effective_speculative_attention_backend)" "$(effective_speculative_use_local_argmax_reduction)" "$(effective_speculative_draft_sample_method)")
+    VLLM_ARGS+=(--speculative-config "$generated_speculative_config")
+  fi
+
+  local cudagraph_mode
+  if [[ -n "${COMPILATION_CONFIG_JSON:-}" ]]; then
+    VLLM_ARGS+=(--compilation-config "$COMPILATION_CONFIG_JSON")
+  elif [[ "$MODEL_FAMILY" == deepseek_v41 ]]; then
+    local sizes query_len=$((spec_tokens + 1))
+    sizes=$(seq -s, "$query_len" "$query_len" "$((MAX_NUM_SEQS * query_len))")
+    VLLM_ARGS+=(--compilation-config "{\"mode\":0,\"use_breakable_cudagraph\":true,\"cudagraph_mode\":\"PIECEWISE\",\"cudagraph_capture_sizes\":[$sizes]}")
+  elif [[ "$MODEL_FAMILY" == qwen4_moe && "$MODE" == fast ]]; then
+    VLLM_ARGS+=(--compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}')
+  elif [[ -n "${FLASH_NEXT_ROUTE:-}" && "${MODE:-fast}" == fast ]]; then
+    local sizes
+    sizes=$(seq -s, 1 "$MAX_NUM_SEQS")
+    VLLM_ARGS+=(--compilation-config "{\"mode\":0,\"cudagraph_mode\":\"FULL_DECODE_ONLY\",\"decode_cudagraph_capture_request_sizes\":[$sizes]}")
+  else
+    cudagraph_mode=$(docker_default_cudagraph_mode "$spec_tokens" "$spec_method")
+    if [[ -n "$cudagraph_mode" ]]; then
+      VLLM_ARGS+=(--compilation-config "{\"cudagraph_mode\":\"$cudagraph_mode\"}")
+    fi
+  fi
+}
+
+run_performance_helper() {
+  docker_runtime_options || return 1
+  docker_runtime_mount "$1" readonly || return 1
+  docker_runtime_mount "$MODEL_DIR" readonly || return 1
+  "$VLLM_DOCKER_COMMAND" run --rm "${DOCKER_RUNTIME_OPTIONS[@]}" \
+    --entrypoint python3 "$VLLM_DOCKER_IMAGE" "$@"
+}
+
+flash_next_docker_entrypoint() {
+  SERVER_ENTRYPOINT=()
+  SERVER_COMMAND=()
+  if [[ -n "${FLASH_NEXT_ROUTE:-}" ]]; then
+    SERVER_ENTRYPOINT=(--entrypoint python3)
+    SERVER_COMMAND=(-m vllm_sm75_flash_next)
+  fi
+}
+
+start_server_process() {
+  local pid_file=$1 log_file=$2 container
+  local -a detach=(nohup)
+  if command -v setsid >/dev/null 2>&1; then
+    detach+=(setsid)
+  fi
+  docker_server_options || return 1
+  flash_next_docker_entrypoint
+  if [[ -e "${pid_file}.container" ]]; then
+    docker_stop_service "$pid_file" || return 1
+  fi
+  docker_check_gpu_peers "$log_file" || return 1
+  container=$("$VLLM_DOCKER_COMMAND" create "${DOCKER_RUNTIME_OPTIONS[@]}" \
+    "${SERVER_ENTRYPOINT[@]}" "$VLLM_DOCKER_IMAGE" "${SERVER_COMMAND[@]}" "${VLLM_ARGS[@]}" 2>>"$log_file") || {
+    tail -n 20 "$log_file" >&2
+    return 1
+  }
+  printf '%s\n' "$container" >"${pid_file}.container" || {
+    "$VLLM_DOCKER_COMMAND" rm "$container" >/dev/null
+    return 1
+  }
+  "${detach[@]}" "$VLLM_DOCKER_COMMAND" start --attach "$container" >>"$log_file" 2>&1 &
+  CURRENT_SERVER_PID=$!
+  printf '%s\n' "$CURRENT_SERVER_PID" >"$pid_file"
+}
+
+server_command_summary() {
+  flash_next_docker_entrypoint
+  printf '%q ' "$VLLM_DOCKER_COMMAND" run --network host "${SERVER_ENTRYPOINT[@]}" "$VLLM_DOCKER_IMAGE"
+  printf '%q ' "${SERVER_COMMAND[@]}" "${VLLM_ARGS[@]}"
+}
+
+startup_status_line() {
+  local log_file=$1
+  [[ -s "$log_file" ]] || {
+    printf 'waiting for first log line'
+    return 0
+  }
+  tail -n 30 "$log_file" 2>/dev/null |
+    awk '
+      NF {
+        line=$0
+      }
+      END {
+        if (line == "") {
+          exit
+        }
+        worker = ""
+        if (match(line, /(worker_tp[0-9]+|Worker[^ :]*|TP[0-9]+)/)) {
+          worker = substr(line, RSTART, RLENGTH)
+        }
+        sub(/^.*(INFO|WARNING|ERROR)[^:]*:[[:space:]]*/, "", line)
+        if (worker != "") {
+          print "(" worker " " line ")"
+        } else {
+          print line
+        }
+      }
+    ' |
+    tr '\t\r\n' '   ' |
+    sed -E 's/[[:space:]]+/ /g; s/^[[:space:]]+|[[:space:]]+$//g' |
+    cut -c1-100
+}
+
+startup_stage() {
+  local log_file=$1
+
+  if grep -qE 'Uvicorn running|Application startup complete|Started server process' "$log_file" 2>/dev/null; then
+    printf 'Starting API server'
+  elif grep -qE 'Capturing CUDA graphs|CUDA graph' "$log_file" 2>/dev/null; then
+    printf 'Capturing CUDA graphs'
+  elif grep -qE 'Loading model|Loading weights|model weights|safetensors|shard' "$log_file" 2>/dev/null; then
+    printf 'Loading model weights'
+  elif grep -qE 'Initializing|init|Engine' "$log_file" 2>/dev/null; then
+    printf 'Initializing engine'
+  else
+    printf 'Starting process'
+  fi
+}
+
+startup_progress_percent() {
+  local elapsed=$1
+  local timeout=$2
+  local log_file=$3
+  local percent
+
+  if grep -qE 'Uvicorn running|Application startup complete' "$log_file" 2>/dev/null; then
+    echo 95
+    return 0
+  fi
+  if grep -qE 'Capturing CUDA graphs|CUDA graph' "$log_file" 2>/dev/null; then
+    echo 75
+    return 0
+  fi
+  if grep -qE 'Loading model|Loading weights|model weights|safetensors|shard' "$log_file" 2>/dev/null; then
+    echo 45
+    return 0
+  fi
+  percent=$((elapsed * 90 / timeout))
+  (( percent < 5 )) && percent=5
+  (( percent > 90 )) && percent=90
+  echo "$percent"
+}
+
+progress_bar() {
+  local percent=$1
+  local width=${2:-32}
+  local filled empty
+  filled=$((percent * width / 100))
+  empty=$((width - filled))
+  printf '['
+  printf '%*s' "$filled" '' | tr ' ' '#'
+  printf '%*s' "$empty" '' | tr ' ' '-'
+  printf '] %3s%%' "$percent"
+}
+
+render_startup_progress() {
+  local log_file=$1
+  local elapsed=$2
+  local timeout=$3
+  local frame=$4
+  local percent stage hint
+
+  percent=$(startup_progress_percent "$elapsed" "$timeout" "$log_file")
+  stage=$(startup_stage "$log_file")
+  hint=$(startup_status_line "$log_file")
+
+  {
+    clear
+    banner
+    echo "Starting service"
+    echo
+    printf '  Progress: %s %s\n' "$(progress_bar "$percent")" "$frame"
+    printf '  Time:     %ss / %ss\n' "$elapsed" "$timeout"
+    printf '  Stage:    %s\n' "$stage"
+    printf '  Status:   %s\n' "$hint"
+    echo
+    echo "Full startup log is still written to:"
+    echo "  $log_file"
+  } >/dev/tty
+}
+
+wait_for_ready() {
+  local log_file=$1
+  local url_host=$2
+  local deadline=$((SECONDS + START_TIMEOUT))
+  local fatal_regex='RuntimeError|ValueError|NotImplementedError|CUDA error|OutOfMemoryError|No supported config format|EngineCore encountered a fatal error|EngineDeadError'
+  local pid=""
+  local start_seconds=$SECONDS
+  local frames=('|' '/' '-' '\\')
+  local frame=0 hint elapsed last_notice=0
+  if [[ -n "${CURRENT_SERVER_PID:-}" ]]; then
+    pid="$CURRENT_SERVER_PID"
+  fi
+
+  while (( SECONDS < deadline )); do
+    if curl -fsS "http://${url_host}:${PORT}/health" >/dev/null 2>&1; then
+      if is_tty; then
+        render_startup_progress "$log_file" "$((SECONDS - start_seconds))" "$START_TIMEOUT" "OK"
+        printf 'Startup complete after %ss.\n' "$((SECONDS - start_seconds))" >/dev/tty
+      fi
+      return 0
+    fi
+    if grep -E "$fatal_regex" "$log_file" >/dev/null 2>&1; then
+      if is_tty; then
+        render_startup_progress "$log_file" "$((SECONDS - start_seconds))" "$START_TIMEOUT" "!"
+        printf 'Startup failed.\n' >/dev/tty
+      fi
+      return 1
+    fi
+    if [[ -n "$pid" && ! -d "/proc/$pid" ]]; then
+      if is_tty; then
+        render_startup_progress "$log_file" "$((SECONDS - start_seconds))" "$START_TIMEOUT" "!"
+        printf 'Startup failed: process exited.\n' >/dev/tty
+      fi
+      return 1
+    fi
+    elapsed=$((SECONDS - start_seconds))
+    hint=$(startup_status_line "$log_file")
+    if is_tty; then
+      render_startup_progress "$log_file" "$elapsed" "$START_TIMEOUT" "${frames[$frame]}"
+      frame=$(((frame + 1) % ${#frames[@]}))
+    elif (( elapsed - last_notice >= 30 )); then
+      echo "Starting server... elapsed=${elapsed}s | status=$hint"
+      last_notice=$elapsed
+    fi
+    if startup_can_read_tty; then
+      printf '\n  Press Esc to cancel startup.\n' >/dev/tty
+      if read_startup_cancel_request; then
+        return 130
+      fi
+    else
+      sleep 2
+    fi
+  done
+  if is_tty; then
+    render_startup_progress "$log_file" "$START_TIMEOUT" "$START_TIMEOUT" "!"
+    printf 'Startup timed out after %ss.\n' "$START_TIMEOUT" >/dev/tty
+  fi
+  return 2
+}
+
+startup_can_read_tty() {
+  local pgid tpgid
+  [[ -t 0 && "${NON_INTERACTIVE:-0}" != 1 ]] || return 1
+  pgid=$(ps -o pgid= -p "$$" 2>/dev/null) || return 1
+  tpgid=$(ps -o tpgid= -p "$$" 2>/dev/null) || return 1
+  [[ "${pgid//[[:space:]]/}" == "${tpgid//[[:space:]]/}" ]]
+}
+
+read_startup_cancel_request() {
+  local key answer
+  IFS= read -rsn1 -t 2 key </dev/tty || return 1
+  [[ "$key" == $'\x1b' ]] || return 1
+  printf '\n' >/dev/tty
+  answer=$(read_line_with_esc "Terminate startup and stop the new service? [y/N]: ") || return 1
+  [[ "${answer,,}" == y || "${answer,,}" == yes ]]
+}
+
+cold_compile_admission_failure() {
+  local log_file=$1
+
+  [[ "${VLLM_COMPILE_PREWARM_RETRY:-0}" != "1" ]] || return 1
+  [[ "${VLLM_COMPILE_PREWARM:-1}" != "0" ]] || return 1
+  [[ -s "$log_file" ]] || return 1
+
+  grep -qE 'To serve at least one request.*max seq len|estimated maximum model length is [0-9]+' "$log_file" 2>/dev/null || return 1
+  grep -qE 'Compiling a graph|Cache the graph of compile range|saved AOT compiled function|Dynamo bytecode transform time' "$log_file" 2>/dev/null || return 1
+  return 0
+}
+
+cold_compile_prewarm_len() {
+  local log_file=$1
+  local target=${MAX_MODEL_LEN:-0}
+  local estimate len
+
+  [[ "$target" =~ ^[0-9]+$ && "$target" -gt 0 ]] || return 1
+  estimate=$(grep -Eo 'estimated maximum model length is [0-9]+' "$log_file" 2>/dev/null | awk '{print $NF}' | tail -n 1)
+  if [[ "$estimate" =~ ^[0-9]+$ && "$estimate" -gt 4096 ]]; then
+    len=$((estimate - 4096))
+  else
+    len=$((target * 4 / 5))
+  fi
+  (( len > 4096 )) || return 1
+  len=$((len / 1024 * 1024))
+  (( len >= 4096 && len < target )) || return 1
+  echo "$len"
+}
+
+run_compile_prewarm() {
+  local host_arg=$1
+  local url_host=$2
+  local prewarm_len=$3
+  local original_len=$MAX_MODEL_LEN
+  local original_name=$SERVED_NAME
+  local original_pid=${CURRENT_SERVER_PID:-}
+  local prewarm_name prewarm_safe prewarm_log prewarm_pid_file ready_rc=0 cleanup_rc=0
+
+  prewarm_name="${SERVED_NAME}-compile-prewarm-${prewarm_len}"
+  prewarm_safe=$(printf '%s' "$prewarm_name" | tr -c 'A-Za-z0-9_.-' '_' | sed 's/_*$//')
+  [[ -n "$prewarm_safe" ]] || prewarm_safe="vllm-compile-prewarm"
+  prewarm_log="$LOG_DIR/vllm-${prewarm_safe}-${STAMP}.log"
+  prewarm_pid_file="$LOG_DIR/vllm-${prewarm_safe}.pid"
+
+  MAX_MODEL_LEN=$prewarm_len
+  SERVED_NAME=$prewarm_name
+  build_args "$host_arg"
+
+  {
+    echo "============================================================"
+    echo "$PROJECT_NAME v$VERSION compile prewarm"
+    echo "Launch time: $(date '+%F %T %Z')"
+    echo "Original served name: $original_name"
+    echo "Original max model len: $original_len"
+    echo "Prewarm max model len: $prewarm_len"
+    echo "Model: $MODEL_DIR"
+    echo "Mode: $MODE"
+    echo "GPU devices: ${GPU_DEVICES:-}"
+    echo "Parallel layout: TP${TP_SIZE:-1} x PP${PP_SIZE:-1}"
+    echo "TP/PP rank layout: $(format_tp_rank_groups "${GPU_DEVICES:-}" "${TP_SIZE:-1}" || true)"
+    echo "Command: $(server_command_summary)"
+    echo "============================================================"
+  } > "$prewarm_log"
+
+  echo
+  echo "Cold compile admission failure detected."
+  echo "Running compile prewarm at max_model_len=$prewarm_len, then retrying the original $original_len context."
+  echo "  Prewarm log: $prewarm_log"
+
+  start_server_process "$prewarm_pid_file" "$prewarm_log" || {
+    MAX_MODEL_LEN=$original_len
+    SERVED_NAME=$original_name
+    return 1
+  }
+
+  wait_for_ready "$prewarm_log" "$url_host" || ready_rc=$?
+  if [[ "$ready_rc" == "130" ]]; then
+    cleanup_cancelled_launch "$prewarm_pid_file" || cleanup_rc=1
+  else
+    cleanup_failed_launch "$prewarm_pid_file" || true
+  fi
+
+  MAX_MODEL_LEN=$original_len
+  SERVED_NAME=$original_name
+  CURRENT_SERVER_PID=$original_pid
+  build_args "$host_arg"
+
+  if [[ "$ready_rc" == "130" ]]; then
+    [[ "$cleanup_rc" == 0 ]] || return 131
+    return 130
+  fi
+  if [[ "$ready_rc" == "0" ]]; then
+    echo "Compile prewarm: OK"
+    return 0
+  fi
+
+  echo "Compile prewarm failed. See: $prewarm_log" >&2
+  return 1
+}
+
+smoke_test() {
+  local url_host=$1
+  local model_id model_output
+  model_output=$(python3 - "$url_host" "$PORT" <<'PY'
+import json
+import sys
+import urllib.request
+
+host, port = sys.argv[1], sys.argv[2]
+with urllib.request.urlopen(f"http://{host}:{port}/v1/models", timeout=30) as resp:
+    data = json.load(resp)
+items = data.get("data") or []
+if not items:
+    raise SystemExit("no model returned")
+print(items[0]["id"])
+PY
+)
+  # Runtime sitecustomize hooks may print diagnostic lines on Python startup.
+  model_id=$(printf '%s\n' "$model_output" | tail -n 1)
+
+  python3 - "$url_host" "$PORT" "$model_id" <<'PY'
+import json
+import sys
+import urllib.request
+
+host, port, model_id = sys.argv[1], sys.argv[2], sys.argv[3]
+payload = {
+    "model": model_id,
+    "messages": [{"role": "user", "content": "Reply with OK."}],
+    "max_tokens": 64,
+    "temperature": 0,
+    "stream": False,
+    "chat_template_kwargs": {"enable_thinking": False},
+}
+req = urllib.request.Request(
+    f"http://{host}:{port}/v1/chat/completions",
+    data=json.dumps(payload).encode("utf-8"),
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=120) as resp:
+    data = json.load(resp)
+msg = data["choices"][0]["message"]
+text = (
+    msg.get("content")
+    or msg.get("reasoning_content")
+    or msg.get("reasoning")
+    or ""
+)
+text = str(text).strip()
+if not text:
+    raise SystemExit("empty smoke response")
+print(text.replace("\n", " ")[:120])
+PY
+}
+
+clear_startup_performance_state() {
+  LAST_PERF_STATUS=""
+  LAST_PERF_NOTE=""
+  LAST_PERF_LABEL=""
+  LAST_PERF_PREFILL_MEAN=""
+  LAST_PERF_PREFILL_MEDIAN=""
+  LAST_PERF_DECODE_MEAN=""
+  LAST_PERF_DECODE_MEDIAN=""
+  LAST_PERF_SAMPLES=""
+  LAST_PERF_LONG_PREFILL=""
+  LAST_PERF_LONG_DECODE=""
+}
+
+startup_performance_helper_path() {
+  local candidate
+  # The bundled helper implements this launcher's benchmark arguments.
+  for candidate in "$MANAGER_ROOT/tools/profile_request.py" "$RUNTIME_ROOT/tools/profile_request.py"; do
+    if [[ -f "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+startup_performance_eligibility_reason() {
+  local helper
+
+  if ! [[ "${MAX_MODEL_LEN:-}" =~ ^[0-9]+$ ]] || (( MAX_MODEL_LEN < 4224 )); then
+    printf '%s\n' "unavailable: MAX_MODEL_LEN must be at least 4224 for the fixed 4K/128 lane"
+    return 1
+  fi
+  if ! helper=$(startup_performance_helper_path); then
+    printf '%s\n' "unavailable: tools/profile_request.py was not found under RUNTIME_ROOT or the launcher root"
+    return 1
+  fi
+}
+
+startup_performance_prefix_cache_label() {
+  if [[ "$(current_prefix_cache_label)" == disabled ]]; then
+    printf '%s\n' "prefix cache disabled"
+  else
+    printf '%s\n' "prefix cache enabled (unique benchmark prefixes)"
+  fi
+}
+
+run_startup_performance_sample() {
+  local helper=$1 url_host=$2 prompt_tokens=$3 generation_tokens=$4 label=$5 variant=$6
+  local -a timeout_args=()
+  if [[ "$MODEL_FAMILY" == deepseek_v41 ]]; then
+    # Eager GGUF prefill may keep a 32K stream idle for several minutes.
+    timeout_args=(--read-timeout 1800)
+  fi
+  run_performance_helper "$helper" \
+    --model-dir "$MODEL_DIR" --served-name "$SERVED_NAME" \
+    --base-url "http://${url_host}:${PORT}/v1" --endpoint completions \
+    --prompt-tokens "$prompt_tokens" --gen-tokens "$generation_tokens" \
+    --label "$label" --prompt-variant "$variant" --out /dev/null \
+    --ignore-eos --repeat-text " 1 2 3 4" "${timeout_args[@]}"
+}
+
+startup_performance_sample_values() {
+  local result=$1
+  local expected_prompt=${2:-4096}
+  local expected_completion=${3:-128}
+
+  printf '%s' "$result" | python3 -c '
+import json
+import math
+import sys
+
+raw = sys.stdin.read()
+decoder = json.JSONDecoder()
+record = None
+for index, char in enumerate(raw):
+    if char != "{":
+        continue
+    try:
+        value, _ = decoder.raw_decode(raw, index)
+    except json.JSONDecodeError:
+        continue
+    if isinstance(value, dict) and "prefill_tok_s" in value and "decode_tok_s" in value:
+        record = value
+
+if record is None:
+    raise SystemExit("benchmark helper returned no JSON performance record")
+if record.get("error"):
+    raise SystemExit("request error: {}".format(record.get("error")))
+if record.get("http_status") != 200 or not record.get("stream_done"):
+    raise SystemExit("request did not complete a successful stream")
+if record.get("prompt_tokens") != int(sys.argv[1]) or record.get("completion_tokens") != int(sys.argv[2]):
+    raise SystemExit(
+        "expected exactly {}/{} prompt/completion tokens, got "
+        .format(int(sys.argv[1]), int(sys.argv[2])) +
+        "{}/{}".format(record.get("prompt_tokens"), record.get("completion_tokens"))
+    )
+if record.get("repeat_text_matches") is not True:
+    raise SystemExit("completion did not continue the repeated 1 2 3 4 sequence")
+
+prefill = record.get("prefill_tok_s")
+decode = record.get("decode_tok_s")
+if not all(isinstance(value, (int, float)) and math.isfinite(value) and value > 0
+           for value in (prefill, decode)):
+    raise SystemExit("benchmark helper returned invalid throughput values")
+print(f"{prefill:.6f}\t{decode:.6f}")
+' "$expected_prompt" "$expected_completion"
+}
+
+startup_performance_statistics() {
+  python3 - "$@" <<'PY'
+import statistics
+import sys
+
+values = [float(value) for value in sys.argv[1:]]
+if len(values) != 6:
+    raise SystemExit("expected three prefill and three decode samples")
+prefill = values[:3]
+decode = values[3:]
+print(
+    f"{statistics.mean(prefill):.2f}\t{statistics.median(prefill):.2f}\t"
+    f"{statistics.mean(decode):.2f}\t{statistics.median(decode):.2f}"
+)
+PY
+}
+
+record_startup_performance_helper_error() {
+  local log_file="${LOG_DIR}/startup-performance-${STAMP}.log"
+  if printf '%s\n' "$1" >> "$log_file"; then
+    LAST_PERF_NOTE+=" (details in $log_file)"
+  fi
+  printf '  %s\n' "$LAST_PERF_NOTE"
+}
+
+run_startup_performance_test() {
+  local url_host=$1
+  local helper
+  local -a prefill_samples=() decode_samples=()
+  local run result values prefill decode statistics
+
+  helper=$(startup_performance_helper_path) || {
+    LAST_PERF_STATUS=unavailable
+    LAST_PERF_NOTE="unavailable: tools/profile_request.py was not found"
+    return 1
+  }
+
+  echo
+  local cache_label
+  cache_label=$(startup_performance_prefix_cache_label)
+  echo "Running 4K/128 performance test (3 sequential requests, repeating 1 2 3 4, ${cache_label})..."
+  for run in 1 2 3; do
+    printf '  Sample %d/3... ' "$run"
+    if ! result=$(run_startup_performance_sample "$helper" "$url_host" \
+      4096 128 "launcher-startup-reference-$run" "launcher-${STAMP}-${run}" 2>&1); then
+      LAST_PERF_STATUS=failed
+      LAST_PERF_NOTE="failed: benchmark helper exited during sample $run"
+      echo "failed"
+      record_startup_performance_helper_error "$result"
+      return 1
+    fi
+    if ! values=$(startup_performance_sample_values "$result" 2>&1); then
+      LAST_PERF_STATUS=failed
+      LAST_PERF_NOTE="failed: sample $run: $values"
+      echo "failed"
+      echo "  $LAST_PERF_NOTE"
+      return 1
+    fi
+    IFS=$'\t' read -r prefill decode <<< "$values"
+    prefill_samples+=("$prefill")
+    decode_samples+=("$decode")
+    printf 'prefill %.2f tok/s, decode %.2f tok/s\n' "$prefill" "$decode"
+  done
+
+  if ! statistics=$(startup_performance_statistics \
+    "${prefill_samples[@]}" "${decode_samples[@]}" 2>&1); then
+    LAST_PERF_STATUS=failed
+    LAST_PERF_NOTE="failed: could not aggregate the three performance samples"
+    echo "  $statistics"
+    return 1
+  fi
+  IFS=$'\t' read -r LAST_PERF_PREFILL_MEAN LAST_PERF_PREFILL_MEDIAN \
+    LAST_PERF_DECODE_MEAN LAST_PERF_DECODE_MEDIAN <<< "$statistics"
+  LAST_PERF_STATUS=completed
+  LAST_PERF_NOTE=""
+  LAST_PERF_LABEL="synthetic 4K/128, 3 sequential runs, repeating 1 2 3 4 (${cache_label})"
+  LAST_PERF_SAMPLES="${prefill_samples[0]},${decode_samples[0]};${prefill_samples[1]},${decode_samples[1]};${prefill_samples[2]},${decode_samples[2]}"
+  echo
+  echo "Running synthetic 32K/512 long-context performance test (${cache_label})..."
+  if ! result=$(run_startup_performance_sample "$helper" "$url_host" \
+    32768 512 "launcher-startup-long" "launcher-${STAMP}-long" 2>&1); then
+    LAST_PERF_STATUS=failed
+    LAST_PERF_NOTE="failed: long-context benchmark helper exited"
+    record_startup_performance_helper_error "$result"
+    return 1
+  fi
+  if ! values=$(startup_performance_sample_values "$result" 32768 512 2>&1); then
+    LAST_PERF_STATUS=failed
+    LAST_PERF_NOTE="failed: 32K/512: $values"
+    echo "  $LAST_PERF_NOTE"
+    return 1
+  fi
+  IFS=$'\t' read -r LAST_PERF_LONG_PREFILL LAST_PERF_LONG_DECODE <<< "$values"
+  echo "  32K/512: prefill ${LAST_PERF_LONG_PREFILL} tok/s, decode ${LAST_PERF_LONG_DECODE} tok/s"
+  return 0
+}
+
+run_startup_performance_warmup() {
+  local url_host=$1
+  local helper result
+  helper=$(startup_performance_helper_path) || return 0
+  if ! result=$(run_startup_performance_sample "$helper" "$url_host" \
+    4096 128 "launcher-startup-warmup" "launcher-${STAMP}-warmup" 2>&1); then
+    echo "Startup benchmark warm-up failed; continuing without counting it in performance statistics." >&2
+    return 0
+  fi
+  if ! startup_performance_sample_values "$result" >/dev/null 2>&1; then
+    echo "Startup benchmark warm-up did not complete the fixed 4K/128 contract; continuing." >&2
+    return 0
+  fi
+  echo "Startup benchmark warm-up: completed (4K/128, excluded from statistics)."
+}
+
+maybe_run_startup_performance_test() {
+  local url_host=$1
+  local pid_file=$2
+  local reason answer
+
+  clear_startup_performance_state
+  run_startup_performance_warmup "$url_host"
+  while true; do
+    answer=$(read_line_with_esc "Run 3x 4K/128 + 1x 32K/512 performance test now? [y/N]: ") || {
+      LAST_PERF_STATUS=not_requested
+      return 0
+    }
+    case "$answer" in
+      y|Y)
+        break
+        ;;
+      n|N|"")
+        LAST_PERF_STATUS=not_requested
+        return 0
+        ;;
+      *)
+        echo "Please type y to run the test or n to skip it."
+        ;;
+    esac
+  done
+
+  if ! reason=$(startup_performance_eligibility_reason "$pid_file"); then
+    LAST_PERF_STATUS=unavailable
+    LAST_PERF_NOTE="$reason"
+    echo
+    echo "Performance test unavailable: $reason"
+    return 0
+  fi
+
+  run_startup_performance_test "$url_host" || true
+}
+
+launch_server() {
+  mkdir -p "$LOG_DIR"
+  local safe_name log_file pid_file host_arg url_host
+  if [[ -z "${SERVED_NAME:-}" ]]; then
+    SERVED_NAME=$(basename "$MODEL_DIR")
+  fi
+  GPU_DEVICES=${GPU_DEVICES:-$(detect_default_gpu_devices)}
+  TP_SIZE=${TP_SIZE:-$(gpu_device_count "$GPU_DEVICES")}
+  if [[ -z "${SERVED_NAME:-}" || "$SERVED_NAME" == "." || "$SERVED_NAME" == "/" ]]; then
+    echo "ERROR: Served model name is empty. Set SERVED_NAME or choose a valid checkpoint directory." >&2
+    return 1
+  fi
+  safe_name=$(printf '%s' "$SERVED_NAME" | tr -c 'A-Za-z0-9_.-' '_' | sed 's/_*$//')
+  [[ -n "$safe_name" ]] || safe_name="vllm"
+  log_file="$LOG_DIR/vllm-${safe_name}-${STAMP}.log"
+  pid_file="$LOG_DIR/vllm-${safe_name}.pid"
+
+  if [[ "$SERVICE_SCOPE" == "lan" ]]; then
+    host_arg="0.0.0.0"
+    url_host="127.0.0.1"
+  else
+    host_arg="127.0.0.1"
+    url_host="127.0.0.1"
+  fi
+
+  build_args "$host_arg"
+
+  if [[ "${DRY_RUN:-0}" == "1" ]]; then
+    echo
+    echo "DRY RUN"
+    echo "Environment:"
+    echo "  CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-}"
+    echo "  DFlash draft fetch=$(current_dflash_download_route_label)"
+    echo "  MTP graph policy: $(spec_graph_policy_label)"
+    echo "  VLLM_DISABLE_TILELANG=${VLLM_DISABLE_TILELANG:-0}"
+    echo "  VLLM_ENFORCE_STRICT_TOOL_CALLING=${VLLM_ENFORCE_STRICT_TOOL_CALLING:-0}"
+    echo "Command:"
+    echo "  $(server_command_summary)"
+    return 0
+  fi
+
+  if [[ -n "${KV_DISK_CACHE_DIR:-}" ]]; then
+    mkdir -p -- "$KV_DISK_CACHE_DIR" || return 1
+    if [[ ! -w "$KV_DISK_CACHE_DIR" || ! -x "$KV_DISK_CACHE_DIR" ]]; then
+      echo "ERROR: Disk KV cache directory must be writable and searchable: $KV_DISK_CACHE_DIR" >&2
+      return 1
+    fi
+  fi
+
+  configure_dflash_download_route || return 1
+  "$VLLM_DOCKER_COMMAND" image inspect "$VLLM_DOCKER_IMAGE" >/dev/null || {
+    echo "ERROR: Docker runtime image unavailable. Run ./build.sh first." >&2
+    return 1
+  }
+  warn_display_gpu_occupancy || true
+
+  {
+    echo "============================================================"
+    echo "$PROJECT_NAME v$VERSION"
+    echo "Runtime identity: $DOCKER_RUNTIME_IDENTITY"
+    echo "Base vLLM: $DOCKER_VLLM_VERSION"
+    echo "Image: $VLLM_DOCKER_IMAGE"
+    echo "Launch time: $(date '+%F %T %Z')"
+    echo "Served name: $SERVED_NAME"
+    echo "Model: $MODEL_DIR"
+    echo "Profile: ${PROFILE:-manual}"
+    echo "Mode: $MODE"
+    echo "GPU devices: ${GPU_DEVICES:-}"
+    echo "Parallel layout: TP${TP_SIZE:-1} x PP${PP_SIZE:-1}"
+    echo "TP/PP rank layout: $(format_tp_rank_groups "${GPU_DEVICES:-}" "${TP_SIZE:-1}" || true)"
+    echo "Port: $PORT"
+    echo "Scope: $SERVICE_SCOPE"
+    echo "MTP graph policy: $(spec_graph_policy_label)"
+    echo "TileLang disabled: ${VLLM_DISABLE_TILELANG:-0}"
+    echo "DFlash draft fetch: $(current_dflash_download_route_label)"
+    echo "TQ diagnostics: $(current_tq_diagnostics_label)"
+    echo "Strict tool calling: VLLM_ENFORCE_STRICT_TOOL_CALLING=${VLLM_ENFORCE_STRICT_TOOL_CALLING:-0}"
+    echo "Command: $(server_command_summary)"
+    echo "============================================================"
+  } > "$log_file"
+
+  echo
+  echo "Starting server..."
+  echo "  Log: $log_file"
+  echo "  Mode: $MODE"
+  echo "  MTP graph policy: $(spec_graph_policy_label)"
+  echo "  TileLang disabled: ${VLLM_DISABLE_TILELANG:-0}"
+  echo "  DFlash draft fetch: $(current_dflash_download_route_label)"
+  echo "  TQ diagnostics: $(current_tq_diagnostics_label)"
+  echo "  Strict tool calling: VLLM_ENFORCE_STRICT_TOOL_CALLING=${VLLM_ENFORCE_STRICT_TOOL_CALLING:-0}"
+  echo "  Served name: $SERVED_NAME"
+  echo "  Model: $MODEL_DIR"
+  echo "  Bind: $host_arg:$PORT"
+
+  start_server_process "$pid_file" "$log_file" || return 1
+
+  local ready_rc=0
+  wait_for_ready "$log_file" "$url_host" || ready_rc=$?
+  if [[ "$ready_rc" != "0" ]]; then
+    local prewarm_len retry_rc
+    if [[ "$ready_rc" == "130" ]]; then
+      echo "Startup cancelled; cleaning up server processes."
+      if ! cleanup_cancelled_launch "$pid_file"; then
+        return 131
+      fi
+      return 130
+    fi
+    if cold_compile_admission_failure "$log_file"; then
+      prewarm_len=$(cold_compile_prewarm_len "$log_file" || true)
+      if [[ -n "$prewarm_len" ]]; then
+        cleanup_failed_launch "$pid_file"
+        if run_compile_prewarm "$host_arg" "$url_host" "$prewarm_len"; then
+          echo
+          echo "Retrying original launch after compile prewarm..."
+          local old_stamp=$STAMP
+          STAMP=$(date +%Y%m%d-%H%M%S)
+          VLLM_COMPILE_PREWARM_RETRY=1 launch_server
+          retry_rc=$?
+          STAMP=$old_stamp
+          unset VLLM_COMPILE_PREWARM_RETRY
+          return "$retry_rc"
+        else
+          retry_rc=$?
+          if [[ "$retry_rc" == "130" || "$retry_rc" == "131" ]]; then
+            return "$retry_rc"
+          fi
+        fi
+      fi
+    fi
+    echo
+    echo "START FAILED"
+    echo "Log: $log_file"
+    tail -n 120 "$log_file" || true
+    echo "Cleaning up failed server processes..."
+    cleanup_failed_launch "$pid_file"
+    return 1
+  fi
+
+  echo "Health check: OK"
+  if ! validate_configured_kv_concurrency "$log_file"; then
+    echo "Cleaning up service that cannot satisfy configured concurrency..."
+    cleanup_failed_launch "$pid_file"
+    return 1
+  fi
+  if [[ "${SKIP_STARTUP_SMOKE:-0}" == "1" ]]; then
+
+    local api_local="http://127.0.0.1:${PORT}/v1"
+    local api_lan=""
+    if [[ "$SERVICE_SCOPE" == "lan" ]]; then
+      api_lan="http://$(hostname -I 2>/dev/null | awk '{print $1}'):${PORT}/v1"
+    fi
+    LAST_PID_FILE="$pid_file"
+    LAST_LOG_FILE="$log_file"
+    LAST_API_LOCAL="$api_local"
+    LAST_API_LAN="$api_lan"
+    LAST_SMOKE_OUTPUT="skipped"
+    clear_startup_performance_state
+    save_manager_state
+
+    echo
+    echo "START OK"
+    echo "Smoke response: skipped"
+    echo "PID file: $pid_file"
+    echo "Log: $log_file"
+    echo "Local API: $api_local"
+    if [[ -n "$api_lan" ]]; then
+      echo "LAN API:   $api_lan"
+    fi
+
+    if is_tty; then
+      show_launch_status
+    fi
+    return 0
+  fi
+
+  local smoke_output
+  echo "Running smoke test..."
+  if ! smoke_output=$(smoke_test "$url_host" 2>&1); then
+    echo
+    echo "SMOKE FAILED"
+    echo "$smoke_output"
+    echo "Log: $log_file"
+    echo "Cleaning up failed server processes..."
+    cleanup_failed_launch "$pid_file"
+    return 1
+  fi
+
+  local api_local="http://127.0.0.1:${PORT}/v1"
+  local api_lan=""
+  if [[ "$SERVICE_SCOPE" == "lan" ]]; then
+    api_lan="http://$(hostname -I 2>/dev/null | awk '{print $1}'):${PORT}/v1"
+  fi
+  LAST_PID_FILE="$pid_file"
+  LAST_LOG_FILE="$log_file"
+  LAST_API_LOCAL="$api_local"
+  LAST_API_LAN="$api_lan"
+  LAST_SMOKE_OUTPUT="$smoke_output"
+  clear_startup_performance_state
+  save_manager_state
+
+  if is_tty; then
+    maybe_run_startup_performance_test "$url_host" "$pid_file"
+    save_manager_state
+  fi
+
+  echo
+  echo "START OK"
+  echo "Smoke response: $smoke_output"
+  echo "PID file: $pid_file"
+  echo "Log: $log_file"
+  echo "Local API: $api_local"
+  if [[ -n "$api_lan" ]]; then
+    echo "LAN API:   $api_lan"
+  fi
+
+  if is_tty; then
+    show_launch_status
+    show_startup_performance_report
+  fi
+}
+
+prepare_flash_next_profile() {
+  FLASH_NEXT_ROUTE=""
+  [[ "$MODEL_FAMILY" == qwen4 ]] || return 0
+  local required_tp
+  case "${MODEL_VARIANT:-}" in
+    flash-next-nvfp4) FLASH_NEXT_ROUTE=nvfp4; required_tp=8 ;;
+    flash-next-gguf)
+      FLASH_NEXT_ROUTE=gguf
+      required_tp=4
+      [[ "$TP_SIZE" != 2 ]] || required_tp=2
+      ;;
+    *) return 0 ;;
+  esac
+  if [[ "$FLASH_NEXT_ROUTE" == gguf && "$TP_SIZE" == 2 && "${PP_SIZE:-1}" == 2 ]]; then
+    if [[ "$(effective_speculative_tokens)" != 0 || -n "${SPECULATIVE_CONFIG:-}" ]]; then
+      echo "ERROR: Set speculative decoding to disabled for the Flash Next GGUF TP2 x PP2 route." >&2
+      return 1
+    fi
+  elif [[ "$TP_SIZE" != "$required_tp" || "${PP_SIZE:-1}" != 1 ]]; then
+    echo "ERROR: This Flash Next profile requires TP$required_tp and PP1." >&2
+    return 1
+  fi
+  if [[ "$QWEN_FLASH_HAS_PLE" != 1 || ! "${KV_CACHE_MIB:-}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: Flash Next profiles require a local config.json with PLE and a fixed KV_CACHE_MIB budget." >&2
+    return 1
+  fi
+  if ! config_key_has_explicit_value MM_IMAGE_LIMIT && ! config_key_has_explicit_value MM_LIMIT_JSON; then
+    MM_IMAGE_LIMIT=1
+    MM_LIMIT_JSON=""
+  fi
+  if [[ "$FLASH_NEXT_ROUTE" == gguf ]]; then
+    if [[ "$(current_prefix_cache_label)" == enabled &&
+          ! "${GGUF_QSA_CPU_GIB:-0}" =~ ^0+([.]0+)?$ ]]; then
+      echo "ERROR: Flash Next GGUF prefix caching and QSA KV spillover cannot be combined." >&2
+      return 1
+    fi
+    local budget
+    for budget in "${GGUF_QSA_CPU_GIB:-0}" "${GGUF_EXPERT_CPU_GIB:-0}"; do
+      if [[ ! "$budget" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+        echo "ERROR: GGUF RAM budgets must be nonnegative GiB values per GPU." >&2
+        return 1
+      fi
+    done
+    local qsa_gpu_mib=${GGUF_QSA_GPU_MIB:-0}
+    if [[ ! "$qsa_gpu_mib" =~ ^(0|[1-9][0-9]{0,6})$ ]] ||
+       ((qsa_gpu_mib % 2 != 0 || qsa_gpu_mib >= KV_CACHE_MIB)); then
+      echo "ERROR: GGUF QSA GPU MiB must be even and smaller than KV_CACHE_MIB." >&2
+      return 1
+    fi
+    if ((qsa_gpu_mib > 0)) && [[ "${GGUF_QSA_CPU_GIB:-0}" =~ ^0+([.]0+)?$ ]]; then
+      echo "ERROR: GGUF QSA GPU spillover needs a positive QSA RAM budget." >&2
+      return 1
+    fi
+    local expert_slots=${GGUF_EXPERT_CACHE_SLOTS:-0}
+    if [[ ! "$expert_slots" =~ ^(0|[1-9][0-9]{0,2})$ ]] || ((expert_slots > 512)); then
+      echo "ERROR: GGUF expert cache slots must be an integer from 0 to 512." >&2
+      return 1
+    fi
+    if ((expert_slots > 0)) && [[ "${GGUF_EXPERT_CPU_GIB:-0}" =~ ^0+([.]0+)?$ ]]; then
+      echo "ERROR: GGUF expert caching requires a positive expert RAM budget." >&2
+      return 1
+    fi
+    if [[ "$TP_SIZE" == 2 && "${PP_SIZE:-1}" == 1 &&
+          "${GGUF_EXPERT_CPU_GIB:-0}" =~ ^0+([.]0+)?$ ]]; then
+      echo "ERROR: Experimental Flash Next GGUF TP2 requires a routed-expert RAM budget." >&2
+      return 1
+    fi
+    if [[ ! -f "${GGUF_FILE:-}" || ! -f "${GGUF_MM_PROJ:-}" ]]; then
+      echo "ERROR: Set GGUF_FILE to the first GGUF shard and GGUF_MM_PROJ to the vision projector." >&2
+      return 1
+    fi
+    GGUF_FILE=$(realpath -e -- "$GGUF_FILE")
+    GGUF_MM_PROJ=$(realpath -e -- "$GGUF_MM_PROJ")
+  fi
+}
+
+prepare_deepseek_v41_profile() {
+  [[ "$MODEL_FAMILY" == deepseek_v41 ]] || return 0
+
+  if [[ "$TP_SIZE" != 8 || "${PP_SIZE:-1}" != 1 || "$MESSAGE_TYPE" != text-only ]]; then
+    echo "ERROR: DeepSeek V4.1 Coder GGUF requires TP8, PP1 and text-only mode." >&2
+    return 1
+  fi
+  local method draft
+  method=$(effective_speculative_method)
+  case "$method" in
+    none|"") ;;
+    dspark)
+      draft=$(effective_speculative_model)
+      if [[ ! -f "$draft/config.json" || ! -f "$draft/dspark.json" || ! -f "$draft/dspark.bin" ]]; then
+        echo "ERROR: Select a local DeepSeek DSpark checkpoint with config.json, dspark.json and dspark.bin." >&2
+        return 1
+      fi
+      ;;
+    *)
+      echo "ERROR: DeepSeek V4.1 Coder GGUF supports autoregressive decoding and DSpark." >&2
+      return 1
+      ;;
+  esac
+  if [[ -n "${KV_CACHE_MIB:-}" && ! "$KV_CACHE_MIB" =~ ^[1-9][0-9]{0,6}$ ]]; then
+    echo "ERROR: KV_CACHE_MIB must be a positive integer." >&2
+    return 1
+  fi
+  if [[ -n "${QUANTIZATION:-}" && "$QUANTIZATION" != none ]]; then
+    echo "ERROR: The DeepSeek V4.1 loader selects the checkpoint quantization." >&2
+    return 1
+  fi
+  if [[ -n "${KV_CACHE_DTYPE:-}" && "$KV_CACHE_DTYPE" != nvfp4_ds_mla ]]; then
+    echo "ERROR: DeepSeek V4.1 Coder GGUF requires KV_CACHE_DTYPE=nvfp4_ds_mla." >&2
+    return 1
+  fi
+  local suffix=-00001-of-00006.gguf index shard
+  if [[ -z "${GGUF_FILE:-}" ]]; then
+    GGUF_FILE=$(find -L "$MODEL_DIR" -maxdepth 2 -type f -name "*-IQ2_XXS$suffix" -print -quit)
+  fi
+  if [[ "${GGUF_FILE:-}" != *"$suffix" ]]; then
+    echo "ERROR: Select the DeepSeek Coder GGUF directory or set GGUF_FILE to its first shard." >&2
+    return 1
+  fi
+  local shard_dir
+  shard_dir=$(realpath -e -- "$(dirname -- "$GGUF_FILE")") || return 1
+  GGUF_FILE="$shard_dir/$(basename -- "$GGUF_FILE")"
+  for index in 00001 00002 00003 00004 00005 00006; do
+    shard=${GGUF_FILE%"$suffix"}-$index-of-00006.gguf
+    if [[ ! -f "$shard" ]]; then
+      echo "ERROR: Missing DeepSeek Coder GGUF shard: $shard" >&2
+      return 1
+    fi
+  done
+  QUANTIZATION=""
+  KV_CACHE_DTYPE=nvfp4_ds_mla
+}
+
+requested_ple_placement() {
+  if [[ -n "${PLE_PLACEMENT:-}" ]]; then
+    printf '%s\n' "$PLE_PLACEMENT"
+  elif [[ "${MODEL_FAMILY:-}" == qwen4_moe ]]; then
+    printf 'auto\n'
+  else
+    printf 'ssd\n'
+  fi
+}
+
+qwen_checkpoint_has_ple() {
+  local model_dir=$1
+  [[ -n "$model_dir" && -r "$model_dir/config.json" ]] || return 1
+  python3 - "$model_dir/config.json" <<'PY_CONFIG'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    config = json.load(stream)
+raise SystemExit(not config.get("text_config", config).get("ple_layer_ids"))
+PY_CONFIG
+}
+
+prepare_runtime_defaults() {
+  if [[ -z "${MODEL_DIR:-}" ]]; then
+    echo "ERROR: MODEL_DIR is required. Choose item 1 first." >&2
+    return 1
+  fi
+  if [[ ! -d "$MODEL_DIR" ]]; then
+    echo "ERROR: Model directory does not exist: $MODEL_DIR" >&2
+    return 1
+  fi
+  local detected_model_family
+  detected_model_family=$(guess_model_family "$MODEL_DIR")
+  if [[ -z "${MODEL_FAMILY:-}" ]] || {
+    [[ "$MODEL_FAMILY" == "qwen" ]] && ! config_key_has_explicit_value MODEL_FAMILY
+  }; then
+    MODEL_FAMILY=$detected_model_family
+  fi
+  SERVED_NAME=${SERVED_NAME:-$(basename "$MODEL_DIR")}
+  TEMPLATE_DIR=${TEMPLATE_DIR:-"$PROFILE_DIR/templates"}
+  GPU_DEVICES=${GPU_DEVICES:-$(detect_default_gpu_devices)}
+  TP_SIZE=${TP_SIZE:-$(gpu_device_count "$GPU_DEVICES")}
+  if [[ "$MODEL_FAMILY" != deepseek_v41 ]]; then
+    QUANTIZATION=${QUANTIZATION:-$(guess_quantization "$MODEL_DIR")}
+  fi
+  MAX_MODEL_LEN=${MAX_MODEL_LEN:-$(default_context_tokens)}
+  GPU_UTIL=${GPU_UTIL:-$(default_gpu_util)}
+  MAX_BATCHED_TOKENS=${MAX_BATCHED_TOKENS:-2048}
+  MAX_NUM_SEQS=${MAX_NUM_SEQS:-1}
+  MTP_K=${MTP_K:-0}
+  SPECULATIVE_DISABLE_PADDED_DRAFTER_BATCH=${SPECULATIVE_DISABLE_PADDED_DRAFTER_BATCH:-0}
+  SPECULATIVE_USE_LOCAL_ARGMAX_REDUCTION=${SPECULATIVE_USE_LOCAL_ARGMAX_REDUCTION:-0}
+  local selected_gpu_count effective_pp_size
+  effective_pp_size=${PP_SIZE:-1}
+  if [[ ! "$TP_SIZE" =~ ^[1-9][0-9]*$ || ! "$effective_pp_size" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: TP_SIZE and PP_SIZE must be positive integers." >&2
+    return 1
+  fi
+  selected_gpu_count=$(gpu_device_count "$GPU_DEVICES")
+  if (( selected_gpu_count != TP_SIZE * effective_pp_size )); then
+    echo "ERROR: selected GPU count ($selected_gpu_count) must equal TP_SIZE x PP_SIZE ($TP_SIZE x $effective_pp_size)." >&2
+    return 1
+  fi
+  if ! gpu_device_order_matches_selection "$GPU_DEVICES" "$GPU_DEVICES"; then
+    echo "ERROR: GPU_DEVICES must contain unique numeric GPU indices." >&2
+    return 1
+  fi
+  if [[ -n "${CUSTOM_ALL_REDUCE_MODE:-}" ]]; then
+    CUSTOM_ALL_REDUCE_MODE=$(normalize_custom_all_reduce_mode "$CUSTOM_ALL_REDUCE_MODE") || {
+      echo "ERROR: CUSTOM_ALL_REDUCE_MODE must be auto or off." >&2
+      return 1
+    }
+    if [[ -n "${DISABLE_CUSTOM_ALL_REDUCE:-}" ]]; then
+      echo "ERROR: CUSTOM_ALL_REDUCE_MODE cannot be combined with DISABLE_CUSTOM_ALL_REDUCE." >&2
+      return 1
+    fi
+  fi
+  QWEN_FLASH_HAS_PLE=0
+  RESOLVED_PLE_PLACEMENT=""
+  if [[ "$MODEL_FAMILY" == qwen4 || "$MODEL_FAMILY" == qwen4_moe ]]; then
+    RESOLVED_PLE_PLACEMENT=$(requested_ple_placement)
+    case "$RESOLVED_PLE_PLACEMENT" in
+      auto|ssd|ram) ;;
+      *) echo "ERROR: PLE_PLACEMENT must be auto, ssd or ram." >&2; return 1 ;;
+    esac
+    if qwen_checkpoint_has_ple "$MODEL_DIR"; then
+      QWEN_FLASH_HAS_PLE=1
+      if [[ "$RESOLVED_PLE_PLACEMENT" == auto ]]; then
+        RESOLVED_PLE_PLACEMENT=$(python3 "$MANAGER_ROOT/tools/ple_placement.py" "$MODEL_DIR") || return 1
+      fi
+    fi
+  fi
+  prepare_flash_next_profile || return 1
+  PORT=${PORT:-8000}
+  if config_key_has_override REASONING_BUDGET && [[ -n "${REASONING_BUDGET:-}" ]]; then
+    echo "ERROR: Set thinking_token_budget per request in the Docker API." >&2
+    return 1
+  fi
+  if [[ "${SPECULATIVE_DISABLE_PADDED_DRAFTER_BATCH:-0}" == 1 ]] || \
+    [[ "$(json_config_field "${SPECULATIVE_CONFIG:-}" disable_padded_drafter_batch 2>/dev/null || true)" == true ]]; then
+    echo "ERROR: vLLM $DOCKER_VLLM_VERSION removed disable_padded_drafter_batch." >&2
+    return 1
+  fi
+  MODE=${MODE:-fast}
+  normalize_mode
+  SERVICE_SCOPE=${SERVICE_SCOPE:-local}
+  normalize_message_type_defaults || return 1
+  prepare_deepseek_v41_profile || return 1
+  derive_yarn_overrides || return 1
+  apply_speculative_runtime_defaults
+  apply_prefix_cache_defaults
+  if is_docker_tp4_t10_qwen_profile && ! config_key_has_override GPU_UTIL; then
+    # Refresh saved defaults when Prefix Cache was changed in the menu.
+    GPU_UTIL=$(docker_profile_gpu_util "$(resolve_profile_file)" "$GPU_UTIL")
+  fi
+  validate_disk_kv_cache_config || return 1
+  ENABLE_AUTO_TOOL_CHOICE=$(normalize_bool "${ENABLE_AUTO_TOOL_CHOICE:-0}")
+  apply_family_reasoning_defaults
+  if [[ "$ENABLE_AUTO_TOOL_CHOICE" == "1" ]]; then
+    if ! config_key_has_explicit_value TOOL_CALL_PARSER; then
+      if [[ "$MODEL_FAMILY" == qwen4_moe ]]; then
+        TOOL_CALL_PARSER=qwen4
+      else
+        [[ "${TOOL_CALL_PARSER:-}" != qwen4 ]] || TOOL_CALL_PARSER=""
+        TOOL_CALL_PARSER=${TOOL_CALL_PARSER:-qwen3_xml}
+      fi
+    fi
+    if ! config_key_has_explicit_value VLLM_ENFORCE_STRICT_TOOL_CALLING; then
+      VLLM_ENFORCE_STRICT_TOOL_CALLING=${VLLM_ENFORCE_STRICT_TOOL_CALLING:-1}
+    fi
+  fi
+  validate_mode_kv_policy
+  validate_spec_decode_metrics
+  validate_speculative_route || return 1
+  if [[ -n "${DECODE_CONTEXT_PARALLEL_SIZE:-}" ]]; then
+    if [[ "$DECODE_CONTEXT_PARALLEL_SIZE" != 2 || "$MODEL_FAMILY" != qwen4_moe ||
+          "$TP_SIZE" != 4 || "${PP_SIZE:-1}" != 1 || "$(docker_resolved_kv_cache_layout)" != BLNHC ||
+          "${KV_CACHE_DTYPE:-}" != fp8 || "$(effective_speculative_method)" != dflash ]]; then
+      echo "ERROR: This context-parallel route requires Qwen4 DFlash2, FP8 KV, TP4 × PP1, DCP2, and BLNHC." >&2
+      return 1
+    fi
+  fi
+  prepare_disk_kv_checkpoint_fingerprint || return 1
+}
+
+collect_config_env() {
+  local profile_file
+  if profile_file=$(resolve_profile_file); then
+    apply_profile_overrides "$profile_file" || die "Invalid profile: $profile_file"
+  elif [[ -n "${PROFILE_FILE:-}${PROFILE:-}" ]]; then
+    die "Profile not found: ${PROFILE_FILE:-$PROFILE}"
+  fi
+  prepare_runtime_defaults || die "Invalid runtime configuration."
+}
+
+print_review() {
+  if is_tty; then
+    clear >/dev/tty 2>/dev/null || true
+  fi
+  banner
+  local message_type=${MESSAGE_TYPE:-text-only} ple_label=n/a kv_budget=auto
+  local kv_layout
+  kv_layout=$(docker_resolved_kv_cache_layout)
+  if [[ -n "${KV_CACHE_MIB:-}" ]]; then
+    kv_budget="$KV_CACHE_MIB MiB/GPU"
+  fi
+  if [[ "${QWEN_FLASH_HAS_PLE:-0}" == 1 ]]; then
+    ple_label=$RESOLVED_PLE_PLACEMENT
+    if [[ "$(requested_ple_placement)" == auto ]]; then
+      ple_label="auto ($ple_label)"
+    fi
+  fi
+
+  if [[ "${FLASH_NEXT_ROUTE:-}" == gguf ]]; then
+    kv_budget+=", QSA GPU before spill ${GGUF_QSA_GPU_MIB:-0} MiB/GPU, QSA RAM ${GGUF_QSA_CPU_GIB:-0} GiB/GPU, expert RAM ${GGUF_EXPERT_CPU_GIB:-0} GiB/GPU"
+    kv_budget+=", hot expert slots ${GGUF_EXPERT_CACHE_SLOTS:-0}"
+  fi
+
+  cat <<EOF
+Launch summary:
+  Fork release:         v$VERSION
+  Runtime identity:     $DOCKER_RUNTIME_IDENTITY
+  Base vLLM:            $DOCKER_VLLM_VERSION
+  Model directory:      $MODEL_DIR
+  Draft model:          ${SPECULATIVE_MODEL:-not selected}
+  Served name:          $SERVED_NAME
+  Model architecture:   $MODEL_FAMILY
+  vLLM --quantization:  ${QUANTIZATION:-auto}
+  W/A type:             $(guess_precision_scheme "$MODEL_DIR" "${QUANTIZATION:-}")
+  GPU devices:          ${GPU_DEVICES:-$(detect_default_gpu_devices)}
+  Parallel layout:      TP${TP_SIZE} x PP${PP_SIZE:-1}
+  TP/PP rank layout:    $(format_tp_rank_groups "${GPU_DEVICES:-$(detect_default_gpu_devices)}" "$TP_SIZE")
+  KV precision:         ${KV_CACHE_DTYPE:-fp16}
+  KV page layout:       ${kv_layout:-auto}${DECODE_CONTEXT_PARALLEL_SIZE:+ (DCP=${DECODE_CONTEXT_PARALLEL_SIZE})}
+  TQ diagnostics:       $(current_tq_diagnostics_label)
+  Prefix cache:         $(current_prefix_cache_label)
+  Disk KV cache:        ${KV_DISK_CACHE_DIR:-disabled}
+  PLE placement:        $ple_label
+  Fixed KV budget:      $kv_budget
+  Checkpoint fingerprint: $([[ -n "${KV_DISK_CACHE_DIR:-}" ]] && printf '%s' "$DISK_KV_CHECKPOINT_FINGERPRINT" || printf 'n/a')
+  CPU staging bytes:    $([[ -n "${KV_DISK_CACHE_DIR:-}" ]] && printf '%s' "$KV_DISK_CPU_BYTES" || printf 'n/a')
+  Disk KV hash seed:    $([[ -n "${KV_DISK_CACHE_DIR:-}" ]] && printf '%s' "${PYTHONHASHSEED:-0}" || printf 'n/a')
+  Custom all-reduce:    $(current_custom_all_reduce_label)
+  Mamba cache mode:     $([[ -n "${FLASH_NEXT_ROUTE:-}" ]] && printf 'default' || printf '%s' "${MAMBA_CACHE_MODE:-auto}")
+  Context tokens:       $MAX_MODEL_LEN
+  GPU util:             $GPU_UTIL
+  Max batched tokens:   $MAX_BATCHED_TOKENS
+  Max sequences:        $MAX_NUM_SEQS
+  Prefill threshold:    ${LONG_PREFILL_TOKEN_THRESHOLD:-auto}
+  No async scheduling:  ${NO_ASYNC_SCHEDULING:-0}
+  CUDA graph captures:  $(current_cudagraph_capture_label)
+  Spec decode:          $(current_speculative_label)
+  Spec metrics:         ${PER_REQUEST_SPEC_DECODE_METRICS:-none}
+  DFlash draft fetch:   $(current_dflash_download_route_label)
+  Message type:         $message_type
+  Chat template:        $(current_template_label)
+  Reasoning default:    $(current_reasoning_label)
+  Tool calling:         $(current_tool_calling_label)
+  Prompt details:       ${ENABLE_PROMPT_TOKENS_DETAILS:-1}
+  Mode:                 $MODE
+  Spec graph policy:    $(spec_graph_policy_label)
+  Strict tool calling:  VLLM_ENFORCE_STRICT_TOOL_CALLING=${VLLM_ENFORCE_STRICT_TOOL_CALLING:-0}
+  Port:                 $PORT
+  Scope:                $SERVICE_SCOPE
+  API CORS origins:     ${API_ALLOWED_ORIGINS:-vLLM default}
+EOF
+  echo
+}
+
+start_configured_service() {
+  if [[ -z "${MODEL_DIR:-}" ]]; then
+    echo "Set item 1: weight/checkpoint directory first."
+    pause_enter
+    return 0
+  fi
+
+  if ! prepare_runtime_defaults; then
+    pause_enter
+    return 0
+  fi
+
+  apply_mode
+  set_sm75_runtime_env
+  START_TIMEOUT=${START_TIMEOUT:-900}
+  print_review
+  if current_service_info >/dev/null; then
+    confirm_restart_existing || {
+      pause_enter
+      return 0
+    }
+  else
+    confirm_start || return 0
+  fi
+
+  if launch_server; then
+    echo
+    echo "Press Enter to return to the main menu. The service will keep running."
+    pause_enter
+  else
+    echo
+    echo "Returned to main menu."
+    pause_enter
+  fi
+}
+
+menu_value() {
+  local value=${1:-}
+  if [[ -n "$value" ]]; then
+    printf '%s' "$value"
+  else
+    printf '<unset>'
+  fi
+}
+
+render_main_menu_item() {
+  local idx=$1
+  local current=$2
+  local text=$3
+
+  MAIN_MENU_ITEM_LINES[$idx]=${MAIN_MENU_RENDERED_LINES:-0}
+  if (( idx == current )); then
+    printf ' > %s\n' "$text"
+  else
+    printf '   %s\n' "$text"
+  fi
+  MAIN_MENU_RENDERED_LINES=$((MAIN_MENU_RENDERED_LINES + 1))
+}
+
+main_menu_item_text() {
+  local idx=$1
+  local gpu_devices tp_size pp_size
+
+  case "$idx" in
+    1) printf '1. Target model:     %s' "$(menu_value "${MODEL_DIR:-}")" ;;
+    2) printf '2. Profile:          %s' "$(current_profile_label)" ;;
+    3)
+      gpu_devices=${GPU_DEVICES:-$(detect_default_gpu_devices)}
+      tp_size=${TP_SIZE:-$(gpu_device_count "$gpu_devices")}
+      pp_size=${PP_SIZE:-1}
+      printf '3. GPU/TP/PP:       %s / TP%s x PP%s' \
+        "$(menu_value "$gpu_devices")" "$tp_size" "$pp_size"
+      ;;
+    4) printf '4. Launch mode:      %s' "${MODE:-fast}" ;;
+    5) printf '5. Port:             %s' "${PORT:-8000}" ;;
+    6) printf '6. Service scope:    %s' "$(current_scope_label)" ;;
+    7) printf '7. Help' ;;
+    8) printf '8. Start service' ;;
+    9) printf '9. Stop service' ;;
+    0) printf '0. Exit' ;;
+  esac
+}
+
+render_main_menu_item_at_cursor() {
+  local idx=$1
+  local current=$2
+  local text
+
+  text=$(main_menu_item_text "$idx")
+  printf '\r\033[2K'
+  if (( idx == current )); then
+    printf ' > %s' "$text"
+  else
+    printf '   %s' "$text"
+  fi
+}
+
+main_menu_supports_in_place_update() {
+  terminal_supports_in_place_update
+}
+
+update_main_menu_selection() {
+  local previous=$1
+  local current=$2
+  local previous_line=${MAIN_MENU_ITEM_LINES[$previous]:-}
+  local current_line=${MAIN_MENU_ITEM_LINES[$current]:-}
+  local prompt_line=${MAIN_MENU_PROMPT_LINE:-}
+  local offset
+
+  [[ "$previous_line" =~ ^[0-9]+$ ]] || return 1
+  [[ "$current_line" =~ ^[0-9]+$ ]] || return 1
+  [[ "$prompt_line" =~ ^[0-9]+$ ]] || return 1
+
+  offset=$((prompt_line - previous_line))
+  printf '\033[%sA' "$offset" >/dev/tty
+  render_main_menu_item_at_cursor "$previous" -1 >/dev/tty
+
+  offset=$((current_line - previous_line))
+  if (( offset > 0 )); then
+    printf '\033[%sB' "$offset" >/dev/tty
+  elif (( offset < 0 )); then
+    printf '\033[%sA' "$((-offset))" >/dev/tty
+  fi
+  render_main_menu_item_at_cursor "$current" "$current" >/dev/tty
+
+  offset=$((prompt_line - current_line))
+  printf '\033[%sB\r\033[2KSelect [0-9]: ' "$offset" >/dev/tty
+}
+
+render_main_menu() {
+  local current=${1:-1}
+  local gpu_devices tp_size pp_size
+  gpu_devices=${GPU_DEVICES:-$(detect_default_gpu_devices)}
+  tp_size=${TP_SIZE:-$(gpu_device_count "$gpu_devices")}
+  pp_size=${PP_SIZE:-1}
+
+  if is_tty; then
+    clear >/dev/tty 2>/dev/null || true
+  fi
+  banner
+  echo "Main menu"
+  echo
+  render_service_status
+  declare -gA MAIN_MENU_ITEM_LINES=()
+  MAIN_MENU_RENDERED_LINES=0
+  render_main_menu_item 1 "$current" "$(main_menu_item_text 1)"
+  printf '     Draft model:      %s\n' "$(menu_value "${SPECULATIVE_MODEL:-}")"
+  MAIN_MENU_RENDERED_LINES=$((MAIN_MENU_RENDERED_LINES + 1))
+  render_main_menu_item 2 "$current" "$(main_menu_item_text 2)"
+  printf '     Model architecture: %s\n' "$(menu_value "${MODEL_FAMILY:-}")"
+  MAIN_MENU_RENDERED_LINES=$((MAIN_MENU_RENDERED_LINES + 1))
+  printf '     Served name:      %s\n' "$(menu_value "${SERVED_NAME:-}")"
+  MAIN_MENU_RENDERED_LINES=$((MAIN_MENU_RENDERED_LINES + 1))
+  printf '     vLLM quant:       %s\n' "$(menu_value "${QUANTIZATION:-auto}")"
+  MAIN_MENU_RENDERED_LINES=$((MAIN_MENU_RENDERED_LINES + 1))
+  printf '     W/A type:         %s\n' "$(menu_value "$(guess_precision_scheme "${MODEL_DIR:-}" "${QUANTIZATION:-}")")"
+  MAIN_MENU_RENDERED_LINES=$((MAIN_MENU_RENDERED_LINES + 1))
+  printf '     KV precision:     %s\n' "$(menu_value "${KV_CACHE_DTYPE:-fp16}")"
+  MAIN_MENU_RENDERED_LINES=$((MAIN_MENU_RENDERED_LINES + 1))
+  printf '     Prefix cache:     %s\n' "$(menu_value "$(current_prefix_cache_label)")"
+  MAIN_MENU_RENDERED_LINES=$((MAIN_MENU_RENDERED_LINES + 1))
+  printf '     Context tokens:   %s\n' "$(menu_value "${MAX_MODEL_LEN:-$(default_context_tokens)}")"
+  MAIN_MENU_RENDERED_LINES=$((MAIN_MENU_RENDERED_LINES + 1))
+  printf '     GPU util:         %s\n' "$(menu_value "${GPU_UTIL:-$(default_gpu_util)}")"
+  MAIN_MENU_RENDERED_LINES=$((MAIN_MENU_RENDERED_LINES + 1))
+  printf '     Batch tokens:     %s\n' "$(menu_value "${MAX_BATCHED_TOKENS:-2048}")"
+  MAIN_MENU_RENDERED_LINES=$((MAIN_MENU_RENDERED_LINES + 1))
+  printf '     Max sequences:    %s\n' "$(menu_value "${MAX_NUM_SEQS:-1}")"
+  MAIN_MENU_RENDERED_LINES=$((MAIN_MENU_RENDERED_LINES + 1))
+  printf '     Spec decode:      %s\n' "$(menu_value "$(current_speculative_label)")"
+  MAIN_MENU_RENDERED_LINES=$((MAIN_MENU_RENDERED_LINES + 1))
+  printf '     Message type:     %s\n' "$(menu_value "${MESSAGE_TYPE:-text-only}")"
+  MAIN_MENU_RENDERED_LINES=$((MAIN_MENU_RENDERED_LINES + 1))
+  printf '     Chat template:    %s\n' "$(menu_value "$(current_template_label)")"
+  MAIN_MENU_RENDERED_LINES=$((MAIN_MENU_RENDERED_LINES + 1))
+  printf '     Reasoning:        %s\n' "$(menu_value "$(current_reasoning_label)")"
+  MAIN_MENU_RENDERED_LINES=$((MAIN_MENU_RENDERED_LINES + 1))
+  printf '     Tool calling:     %s\n' "$(menu_value "$(current_tool_calling_label)")"
+  MAIN_MENU_RENDERED_LINES=$((MAIN_MENU_RENDERED_LINES + 1))
+  render_main_menu_item 3 "$current" "$(main_menu_item_text 3)"
+  render_main_menu_item 4 "$current" "$(main_menu_item_text 4)"
+  render_main_menu_item 5 "$current" "$(main_menu_item_text 5)"
+  render_main_menu_item 6 "$current" "$(main_menu_item_text 6)"
+  render_main_menu_item 7 "$current" "$(main_menu_item_text 7)"
+  render_main_menu_item 8 "$current" "$(main_menu_item_text 8)"
+  render_main_menu_item 9 "$current" "$(main_menu_item_text 9)"
+  render_main_menu_item 0 "$current" "$(main_menu_item_text 0)"
+  echo
+  MAIN_MENU_RENDERED_LINES=$((MAIN_MENU_RENDERED_LINES + 1))
+  echo "Use Up/Down, Enter to select. Number keys jump directly. Esc/0 exits."
+  MAIN_MENU_RENDERED_LINES=$((MAIN_MENU_RENDERED_LINES + 1))
+  echo "Profile presets are optional. They only fill editable runtime parameters."
+  MAIN_MENU_RENDERED_LINES=$((MAIN_MENU_RENDERED_LINES + 1))
+  echo
+  MAIN_MENU_RENDERED_LINES=$((MAIN_MENU_RENDERED_LINES + 1))
+  MAIN_MENU_PROMPT_LINE=$MAIN_MENU_RENDERED_LINES
+}
+
+read_main_menu_choice() {
+  local current=$1
+  local timeout=${2:-}
+  local key seq selected_index
+
+  if [[ -n "$timeout" ]]; then
+    IFS= read -rsn1 -t "$timeout" key </dev/tty || return 124
+  else
+    IFS= read -rsn1 key </dev/tty || return 1
+  fi
+
+  if [[ "$key" == $'\x04' ]]; then
+    printf '\n' >/dev/tty
+    return 1
+  fi
+  if [[ -z "$key" ]]; then
+    printf '\n' >/dev/tty
+    printf '%s\n' "$current"
+    return 0
+  fi
+
+  if [[ "$key" == $'\x1b' ]]; then
+    seq=$(read_escape_sequence) || seq=""
+    if [[ -z "$seq" ]]; then
+      return 1
+    fi
+    case "$seq" in
+      "[A"|"OA")
+        if (( current == 0 )); then
+          current=9
+        elif (( current > 1 )); then
+          current=$((current - 1))
+        else
+          current=0
+        fi
+        printf '__INDEX__:%s\n' "$current"
+        return 0
+        ;;
+      "[B"|"OB")
+        if (( current == 0 )); then
+          current=1
+        elif (( current < 9 )); then
+          current=$((current + 1))
+        else
+          current=0
+        fi
+        printf '__INDEX__:%s\n' "$current"
+        return 0
+        ;;
+    esac
+    printf '\n' >/dev/tty
+    return 0
+  fi
+
+  printf '\n' >/dev/tty
+  if [[ "$key" =~ ^[0-9]$ ]]; then
+    printf '%s\n' "$key"
+    return 0
+  fi
+
+  selected_index="$key"
+  printf '%s\n' "$selected_index"
+}
+
+service_manager() {
+  local choice menu_idx=1 previous_menu_idx refresh_timeout rc redraw_menu=1
+  local normalized_devices detected_family
+  load_manager_state
+  if [[ -d "${MODEL_DIR:-}" ]]; then
+    detected_family=$(guess_model_family "$MODEL_DIR")
+    if [[ -z "${MODEL_FAMILY:-}" || "$MODEL_FAMILY" == "qwen" ]]; then
+      MODEL_FAMILY=$detected_family
+    fi
+  fi
+  if [[ -n "${GPU_DEVICES:-}" ]] && \
+     normalized_devices=$(gpu_devices_to_indices "$GPU_DEVICES"); then
+    GPU_DEVICES=$normalized_devices
+  fi
+  MODE=${MODE:-fast}
+  PORT=${PORT:-8000}
+  SERVICE_SCOPE=${SERVICE_SCOPE:-local}
+
+  while true; do
+    if (( redraw_menu )); then
+      render_main_menu "$menu_idx"
+      printf 'Select [0-9]: ' >/dev/tty
+      redraw_menu=0
+    fi
+    refresh_timeout=""
+    if service_has_live_kv_cache_usage; then
+      refresh_timeout=${STATUS_REFRESH_SECONDS:-30}
+    fi
+    set +e
+    choice=$(read_main_menu_choice "$menu_idx" "$refresh_timeout")
+    rc=$?
+    set -e
+    if (( rc == 124 )); then
+      redraw_menu=1
+      continue
+    fi
+    if (( rc != 0 )); then
+      exit 0
+    fi
+    case "$choice" in
+      __INDEX__:*)
+        previous_menu_idx=$menu_idx
+        menu_idx=${choice#__INDEX__:}
+        if main_menu_supports_in_place_update; then
+          update_main_menu_selection "$previous_menu_idx" "$menu_idx" || {
+            printf '\n' >/dev/tty
+            redraw_menu=1
+          }
+        else
+          printf '\n' >/dev/tty
+          redraw_menu=1
+        fi
+        continue
+        ;;
+    esac
+    redraw_menu=1
+    case "$choice" in
+      1)
+        select_weight_dir
+        ;;
+      2)
+        select_profile_preset
+        ;;
+      3)
+        select_gpu_devices_menu
+        ;;
+      4)
+        select_mode_menu
+        ;;
+      5)
+        input_port_menu
+        ;;
+      6)
+        select_scope_menu
+        ;;
+      7)
+        show_help
+        ;;
+      8)
+        start_configured_service
+        ;;
+      9)
+        stop_service
+        ;;
+      0|q|Q|quit|exit)
+        exit 0
+        ;;
+      "")
+        ;;
+      *)
+        echo "Unknown choice: $choice"
+        pause_enter
+        ;;
+    esac
+  done
+}
+
+has_arg() {
+  local want=$1
+  shift || true
+  local arg
+  for arg in "$@"; do
+    [[ "$arg" == "$want" ]] && return 0
+  done
+  return 1
+}
+
+run_start_flow() {
+  collect_config_env
+  apply_mode
+  set_sm75_runtime_env
+  START_TIMEOUT=${START_TIMEOUT:-900}
+  print_review
+  if [[ "${PRINT_CONFIG:-0}" == "1" ]] || has_arg "--print-config" "$@"; then
+    if [[ -n "${FLASH_NEXT_ROUTE:-}" || "${QWEN_FLASH_HAS_PLE:-0}" == 1 || "$MODEL_FAMILY" == deepseek_v41 ]]; then
+      local host_arg=127.0.0.1
+      [[ "$SERVICE_SCOPE" == lan ]] && host_arg=0.0.0.0
+      build_args "$host_arg"
+      server_command_summary
+      echo
+    fi
+    return 0
+  fi
+  launch_server
+}
+
+main() {
+  cd "$MANAGER_ROOT"
+
+  if has_arg "--help" "$@" || has_arg "-h" "$@"; then
+    show_help
+    exit 0
+  fi
+
+  parse_launcher_args "$@"
+  register_env_config_overrides
+  apply_launcher_path_defaults
+  NON_INTERACTIVE=$(normalize_bool "${NON_INTERACTIVE:-0}")
+  PRINT_CONFIG=$(normalize_bool "${PRINT_CONFIG:-0}")
+
+  mkdir -p "$LOG_DIR"
+
+  if [[ "${NON_INTERACTIVE:-0}" == "1" || "${PRINT_CONFIG:-0}" == "1" || ! -t 0 ]]; then
+    run_start_flow "$@"
+  else
+    service_manager
+  fi
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

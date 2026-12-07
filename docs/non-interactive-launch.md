@@ -1,0 +1,100 @@
+# Non-Interactive Launch
+
+Build the runtime with `./build.sh`, then pass a flat profile path. Profile
+files contain route parameters only; checkpoint, GPU topology, port, and mode
+remain launcher options.
+
+```bash
+./launcher.sh \
+  --model-dir /path/to/Qwen3.8-27B-INT4 \
+  --profile 2xT10/qwen38-27b/w4a16/mtp3-fp8kv-1x262K-text-only.env \
+  --mode fast \
+  --gpu-devices 0,1 \
+  --tp-size 2 \
+  --pp-size 1 \
+  --print-config
+```
+
+`--mode` is optional and defaults to `fast`. A profile without `MODE` keeps
+the launcher selection; an explicit profile `MODE=normal` or `MODE=fast` may
+override it. There are no `fast/` or `normal/` profile directories.
+
+Useful options include `--model-dir`, `--speculative-model`, `--profile`,
+`--mode`, `--gpu-devices`, `--tp-size`, `--pp-size`, `--port`,
+`--start-timeout`, and `--print-config`. Use `--set KEY=VALUE` for advanced
+launcher/runtime settings. Do not add Prefix Cache, Mamba cache, GPU, port, or
+model-path fields to a profile; the validator rejects them.
+
+The profile library is a validation matrix, not a promise that every filename
+fits every machine. Capacity and performance are promoted only after the
+external audit records startup, 4K/128, 32K/512, concurrency, and image
+correctness evidence.
+
+For browser clients hosted on a different origin, set `API_ALLOWED_ORIGINS` to a JSON list of origins when starting the service. For example, add `--set 'API_ALLOWED_ORIGINS=["https://example.org"]'`. Use the scheme, host and optional port, without a URL path. If the browser prompts for Local Network Access, grant it to the client site.
+
+
+## Qwen Flash Next PLE placement
+
+`--ple-placement ssd` (default) reads PLE rows on demand from the checkpoint.
+Linux may serve these reads from its page cache. `--ple-placement ram` loads
+the PLE table into pinned host memory. Set `PLE_PLACEMENT` to `ssd` or `ram`
+for the same behavior through the environment. Use `--print-config` to check
+the selected mode.
+
+## Experimental Flash Next GGUF host memory
+
+The Launcher runtime menu and CLI accept four options. All default to zero.
+
+| Option | Placement |
+| --- | --- |
+| `--gguf-qsa-cpu-gib` | Pinned RAM limit per GPU for active QSA K/V. A positive value moves the QSA K/V pool to RAM. Index pages, recurrent state, and draft KV stay on the GPU. |
+| `--gguf-qsa-gpu-mib` | With a positive QSA RAM limit, reserve this many MiB of the fixed KV GPU budget for QSA. Free GPU blocks are allocated first and subsequent blocks use pinned RAM. The reservation must be even. |
+| `--gguf-expert-cpu-gib` | Pinned RAM limit per GPU for complete routed-expert projection banks. CUDA stages the selected packed weights for single-token decode. |
+| `--gguf-expert-cache-slots` | GPU cache slots per RAM-backed expert projection. Repeatedly routed experts are promoted during single-token decode. Cold reads use the RAM backing. |
+
+A positive `--gguf-qsa-cpu-gib` moves only active QSA K/V to RAM. Set
+`--gguf-qsa-gpu-mib` as well to enable GPU-first overflow. Leave both at zero
+to keep all KV on the GPU.
+
+QSA overflow maps both memory regions at startup. Live blocks keep the same
+address until released and the scheduler reuses free GPU blocks first. The
+GPU reservation counts toward `--kv-cache-mib`. KV overflow requires CUDA
+host NUMA virtual memory support. Each device allocates its own host backing.
+Use `--print-config` to check the requested budgets before starting.
+
+## Experimental SSD Prefix Cache
+
+The launcher can opt into vLLM's built-in `OffloadingConnector` with a CPU
+staging tier and a filesystem tier. This stores completed prefix KV blocks on
+disk without a separate cache daemon. Keep the directory on persistent storage
+and use the same model path, KV precision, block layout, and parallel settings
+after restarting. The CPU staging allocation uses host RAM; it is not GPU KV
+capacity. On each launch, the launcher hashes every file in the target and
+local draft checkpoints before loading the model. The content digest selects
+a separate disk namespace, so replacing weights at the same path cannot load
+old KV. This adds one full checkpoint read to startup; old namespaces must be
+removed manually to reclaim space. Clear the cache after changing to an
+incompatible runtime. Disk caching requires local checkpoint directories;
+do not modify checkpoint files while the launcher starts or the service runs.
+
+The filesystem tier does not evict old files or enforce a disk quota. Use a
+dedicated volume with sufficient free space, monitor its usage, and clear stale
+cache data while the service is stopped. `KV_DISK_CPU_BYTES` limits only host
+RAM staging. The launcher fixes `PYTHONHASHSEED=0` when disk caching is enabled
+and rejects another value, so block hashes stay stable across restarts.
+
+```bash
+./launcher.sh \
+  --model-dir /path/to/Qwen3.8-27B-AWQ-INT4 \
+  --gpu-devices 0,1,2,3 --tp-size 4 \
+  --set KV_DISK_CACHE_DIR=/path/to/ssd-cache \
+  --set KV_DISK_CPU_BYTES=4294967296 \
+  --print-config
+```
+
+Remove `--print-config` to start the service. This option requires prefix
+caching and sets a stable `PYTHONHASHSEED`. Before stopping the service, wait
+for `vllm:kv_offload_tiering_active_cascade_jobs` to return to zero. Compare
+`vllm:external_prefix_cache_hits_total` and the filesystem tier's
+`vllm:kv_offload_tiering_chunk_hits_total` and
+`vllm:kv_offload_tiering_read_bytes_total` after restarting.

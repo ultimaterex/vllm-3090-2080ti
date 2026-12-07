@@ -1,0 +1,334 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT=${STABLE_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)}
+PROFILE_DIR=${PROFILE_DIR:-"$ROOT/profiles"}
+
+if [[ ! -d "$PROFILE_DIR" ]]; then
+  echo "profile directory not found: $PROFILE_DIR" >&2
+  exit 2
+fi
+
+read_profile_value() {
+  local file=$1
+  local key=$2
+  awk -F= -v key="$key" '
+    $1 == key {
+      value = substr($0, index($0, "=") + 1)
+      gsub(/^[ \t]+|[ \t]+$/, "", value)
+      gsub(/^'\''|'\''$/, "", value)
+      gsub(/^"|"$/, "", value)
+      print value
+      exit
+    }
+  ' "$file"
+}
+
+required_keys=(
+  MODEL_FAMILY
+  MODEL_VARIANT
+  QUANTIZATION
+  KV_CACHE_DTYPE
+  MAX_MODEL_LEN
+  GPU_UTIL
+  MAX_NUM_SEQS
+  MESSAGE_TYPE
+  SPECULATIVE_METHOD
+  SPECULATIVE_TOKENS
+)
+
+allowed_key() {
+  case "$1" in
+    MODE|MODEL_FAMILY|MODEL_VARIANT|QUANTIZATION|KV_CACHE_DTYPE|KV_CACHE_MIB|VLLM_KV_CACHE_LAYOUT|DECODE_CONTEXT_PARALLEL_SIZE|MAX_MODEL_LEN|GPU_UTIL|\
+MAX_BATCHED_TOKENS|MAX_NUM_SEQS|LONG_PREFILL_TOKEN_THRESHOLD|NO_ASYNC_SCHEDULING|\
+MESSAGE_TYPE|MM_PROCESSOR_KWARGS|SPECULATIVE_METHOD|SPECULATIVE_TOKENS|SPECULATIVE_DRAFT_SAMPLE_METHOD|ENABLE_YARN)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+total=0
+errors=0
+
+expected_profiles=(
+  2xT10/inkling-2-mini/dflash2-fp8kv-1x262K-text-image.env
+  2xT10/inkling-2-mini/dflash2-fp8kv-2x128K-text-image.env
+  2xT10/inkling-2-mini/dflash2-fp8kv-2x176K-text-only.env
+  2xT10/inkling-2-mini/dspark7-fp8kv-1x262K-text-image.env
+  2xT10/inkling-2-mini/dspark7-fp8kv-2x200K-text-only.env
+  2xT10/inkling-2-mini/nomtp-fp8kv-1x522K-text-image.env
+  2xT10/inkling-2-mini/nomtp-fp8kv-2x203K-text-image.env
+  2xT10/qwen38-27b/w4a16/mtp3-fp8kv-1x262K-text-only.env
+  2xT10/qwen38-27b/w4a16/mtp3-tq4nc-2x220K-text-only.env
+  2xT10/qwen38-27b/w4a16/mtp3-tqk8v4-1x196K-text-image.env
+  2xT10/qwen38-27b/w4a16/mtp3-tqk8v4-2x155K-text-only.env
+  2xT10/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x106K-text-image.env
+  2xT10/qwen4-35b-a3b/int4/dflash2-fp8kv-1x426K-text-image.env
+  2xT10/qwen4-35b-a3b/int4/dflash2-fp8kv-2x164K-text-image.env
+  2x2080Ti/inkling-2-mini/dflash2-fp8kv-1x870K-text-image.env
+  2x2080Ti/inkling-2-mini/dflash2-fp8kv-2x410K-text-image.env
+  2x2080Ti/inkling-2-mini/dflash2-fp8kv-3x220K-text-image.env
+  2x2080Ti/inkling-2-mini/dflash2-fp8kv-4x140K-text-image.env
+  2x2080Ti/inkling-2-mini/dspark7-fp8kv-1x900K-text-image.env
+  2x2080Ti/inkling-2-mini/dspark7-fp8kv-2x430K-text-image.env
+  2x2080Ti/inkling-2-mini/dspark7-fp8kv-3x270K-text-image.env
+  2x2080Ti/inkling-2-mini/dspark7-fp8kv-4x190K-text-image.env
+  2x2080Ti/inkling-2-mini/nomtp-fp8kv-1x1048K-text-image.env
+  2x2080Ti/inkling-2-mini/nomtp-fp8kv-2x530K-text-image.env
+  2x2080Ti/inkling-2-mini/nomtp-fp8kv-3x320K-text-image.env
+  2x2080Ti/inkling-2-mini/nomtp-fp8kv-4x210K-text-image.env
+  2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image.env
+  2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-2x524K-text-image.env
+  2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-3x300K-text-image.env
+  2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-4x262K-text-image.env
+  2x2080Ti/qwen38-27b/w8a16/nomtp-fp16kv-1x121K-text-image.env
+  2x2080Ti/qwen38-27b/w8a16/nomtp-fp16kv-1x176K-text-only.env
+  2x2080Ti/qwen38-27b/w8a16/mtp4-fp16kv-1x148K-text-only.env
+  2x2080Ti/qwen38-27b/w8a16/mtp4-fp8kv-1x186K-text-image.env
+  2x2080Ti/qwen38-27b/w8a16/mtp4-fp8kv-1x262K-text-only.env
+  2x2080Ti/qwen38-27b/w8a16/yarn-fp8kv-1x338K-text-only.env
+  2x2080Ti/qwen38-27b/w4a16/dflash2-fp8kv-1x262K-text-image.env
+  2x2080Ti/qwen38-27b/w4a16/yarn-fp8kv-1x524K-text-only.env
+  2x2080Ti/qwen38-27b/w4a16/mtp4-fp8kv-2x229K-text-only.env
+  2x2080Ti/qwen38-27b/w4a16/dflash-fp8kv-2x176K-text-only.env
+  2x2080Ti/qwen38-27b/w4a16/mtp4-tq4nc-3x262K-text-only.env
+  2x2080Ti/qwen36-35b/w8a16/nomtp-fp16kv-1x262K-text-only.env
+  2x2080Ti/qwen36-35b/w8a16/nomtp-fp8kv-1x221K-text-image.env
+  4xT10/inkling-2-mini/dflash2-fp8kv-1x1048K-text-image.env
+  4xT10/inkling-2-mini/dflash2-fp8kv-2x512K-text-image.env
+  4xT10/inkling-2-mini/dflash2-fp8kv-4x250K-text-image.env
+  4xT10/inkling-2-mini/dspark7-fp8kv-1x1048K-text-image.env
+  4xT10/inkling-2-mini/dspark7-fp8kv-2x500K-text-image.env
+  4xT10/inkling-2-mini/dspark7-fp8kv-4x250K-text-image.env
+  4xT10/qwen38-27b/w4a16/mtp4-fp16kv-1x262K-text-image.env
+  4xT10/qwen38-27b/w4a16/dflash2-fp16kv-1x262K-text-only.env
+  4xT10/qwen38-27b/w4a16/dflash2-fp8kv-2x262K-text-only.env
+  4xT10/qwen38-27b/w4a16/dflash2-tqk8v4-4x220K-text-only.env
+  4xT10/qwen38-27b/w4a16/mtp4-fp8kv-2x262K-text-image.env
+  4xT10/qwen38-27b/w8a16/dflash2-fp16kv-1x240K-text-image.env
+  4xT10/qwen38-27b/w8a16/dflash2-fp16kv-1x262K-text-only.env
+  4xT10/qwen38-27b/w8a16/dflash2-fp8kv-2x220K-text-only.env
+  4xT10/qwen38-27b/w8a16/mtp4-fp8kv-2x262K-text-image.env
+  4xT10/qwen38-27b/w8a16/mtp4-fp16kv-1x262K-text-image.env
+  4xT10/qwen38-flash-next/iq1-m-coder/dflash2-fp8kv-3x262K-text-image.env
+  4xT10/qwen38-flash-next/ud-q2-0/dflash2-fp8kv-1x262K-text-image.env
+  4xT10/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image.env
+  4xT10/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-2x524K-text-image.env
+  4xT10/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-4x262K-text-image.env
+  4xT10/qwen4-35b-a3b/fp8/dflash2-fp8kv-1x393K-text-image.env
+  4xT10/qwen4-35b-a3b/fp8/dflash2-fp8kv-2x151K-text-image.env
+  8xT10/qwen38-flash-next/nvfp4/dflash2-fp8kv-3x240K-text-image.env
+  8xT10/deepseek-v41-flash-1017/gguf-iq2xxs-nvfp4kv-2x1048K-text-only.env
+)
+mapfile -t expected_profiles < <(printf '%s\n' "${expected_profiles[@]}" | sort)
+
+profile_error() {
+  local rel=$1
+  shift
+  echo "ERROR $rel: $*" >&2
+  ((errors += 1))
+}
+
+while IFS= read -r -d '' file; do
+  ((total += 1))
+  rel=${file#"$PROFILE_DIR"/}
+
+  if [[ "/$rel/" == */fast/* || "/$rel/" == */normal/* ]]; then
+    profile_error "$rel" "fast/normal must be selected by the launcher, not profile directories"
+  fi
+
+  invalid_line=$(sed -nE '/^[[:space:]]*($|#)/d; /^[A-Za-z_][A-Za-z0-9_]*=.*/d; =' "$file" | head -n 1)
+  if [[ -n "$invalid_line" ]]; then
+    profile_error "$rel" "invalid profile syntax: $invalid_line"
+  fi
+
+  duplicate_keys=$(sed -nE 's/^([A-Za-z_][A-Za-z0-9_]*)=.*/\1/p' "$file" | sort | uniq -d)
+  if [[ -n "$duplicate_keys" ]]; then
+    while IFS= read -r key; do
+      [[ -n "$key" ]] && profile_error "$rel" "duplicate key $key"
+    done <<< "$duplicate_keys"
+  fi
+
+  while IFS= read -r key; do
+    [[ -n "$key" ]] || continue
+    if ! allowed_key "$key"; then
+      profile_error "$rel" "$key is not part of the route-profile schema"
+    fi
+  done < <(sed -nE 's/^([A-Za-z_][A-Za-z0-9_]*)=.*/\1/p' "$file" | sort -u)
+
+  for key in "${required_keys[@]}"; do
+    value=$(read_profile_value "$file" "$key")
+    if [[ -z "$value" ]]; then
+      profile_error "$rel" "$key is required and must not be empty"
+    fi
+  done
+
+  mode=$(read_profile_value "$file" MODE)
+  if [[ -n "$mode" && "$mode" != fast && "$mode" != normal ]]; then
+    profile_error "$rel" "MODE may be omitted or set to fast/normal, got $mode"
+  fi
+
+  kv=$(read_profile_value "$file" KV_CACHE_DTYPE)
+  case "$kv" in
+    float16|fp8|nvfp4_ds_mla|turboquant_4bit_nc|turboquant_k8v4) ;;
+    auto|default|"")
+      profile_error "$rel" "KV_CACHE_DTYPE must explicitly name the stored KV precision"
+      ;;
+    *)
+      profile_error "$rel" "unsupported KV_CACHE_DTYPE=$kv"
+      ;;
+  esac
+
+  layout=$(read_profile_value "$file" VLLM_KV_CACHE_LAYOUT)
+  case "$layout" in
+    ""|LBHNC|LBNHC|LHBNC|BLHNC|BLNHC|BHLNC) ;;
+    *) profile_error "$rel" "unsupported VLLM_KV_CACHE_LAYOUT=$layout" ;;
+  esac
+
+  draft_sampling=$(read_profile_value "$file" SPECULATIVE_DRAFT_SAMPLE_METHOD)
+  case "$draft_sampling" in
+    ""|greedy|probabilistic) ;;
+    *) profile_error "$rel" "unsupported SPECULATIVE_DRAFT_SAMPLE_METHOD=$draft_sampling" ;;
+  esac
+
+  for key in MAX_MODEL_LEN MAX_NUM_SEQS; do
+    value=$(read_profile_value "$file" "$key")
+    if [[ ! "$value" =~ ^[1-9][0-9]*$ ]]; then
+      profile_error "$rel" "$key must be a positive integer"
+    fi
+  done
+  kv_mib=$(read_profile_value "$file" KV_CACHE_MIB)
+  if [[ -n "$kv_mib" && ! "$kv_mib" =~ ^[1-9][0-9]*$ ]]; then
+    profile_error "$rel" "KV_CACHE_MIB must be a positive integer when present"
+  fi
+  if [[ "$rel" == */qwen38-flash-next/* && -z "$kv_mib" ]]; then
+    profile_error "$rel" "Flash Next profiles require KV_CACHE_MIB"
+  fi
+
+  max_batched_tokens=$(read_profile_value "$file" MAX_BATCHED_TOKENS)
+  if [[ -n "$max_batched_tokens" && ! "$max_batched_tokens" =~ ^[1-9][0-9]*$ ]]; then
+    profile_error "$rel" "MAX_BATCHED_TOKENS must be a positive integer when present"
+  fi
+
+  prefill_threshold=$(read_profile_value "$file" LONG_PREFILL_TOKEN_THRESHOLD)
+  if [[ -n "$prefill_threshold" && ! "$prefill_threshold" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    profile_error "$rel" "LONG_PREFILL_TOKEN_THRESHOLD must be a nonnegative integer when present"
+  fi
+
+  no_async_scheduling=$(read_profile_value "$file" NO_ASYNC_SCHEDULING)
+  if [[ -n "$no_async_scheduling" && "$no_async_scheduling" != 0 && "$no_async_scheduling" != 1 ]]; then
+    profile_error "$rel" "NO_ASYNC_SCHEDULING must be 0 or 1 when present"
+  fi
+
+  gpu_util=$(read_profile_value "$file" GPU_UTIL)
+  if ! awk -v value="$gpu_util" 'BEGIN { exit !(value ~ /^0([.][0-9]+)?$/ && value > 0 && value < 1) }'; then
+    profile_error "$rel" "GPU_UTIL must be greater than 0 and lower than 1"
+  fi
+
+  message_type=$(read_profile_value "$file" MESSAGE_TYPE)
+  case "$message_type" in
+    text-only|text+image) ;;
+    *) profile_error "$rel" "MESSAGE_TYPE must be text-only or text+image" ;;
+  esac
+
+  speculative_method=$(read_profile_value "$file" SPECULATIVE_METHOD)
+  speculative_tokens=$(read_profile_value "$file" SPECULATIVE_TOKENS)
+  if [[ "$PROFILE_DIR" == "$ROOT/profiles" && "$rel" == */qwen38-flash-next/* &&
+    ( "$speculative_method" != dflash || "$speculative_tokens" != 7 ) ]]; then
+    profile_error "$rel" "Flash Next profiles require DFlash2 with seven draft tokens"
+  fi
+  profile_name=${rel##*/}
+  if [[ "$profile_name" =~ mtp([0-9]+)- ]]; then
+    mtp_label=${BASH_REMATCH[1]}
+    if [[ "$speculative_tokens" != "$mtp_label" ]]; then
+      profile_error "$rel" "filename MTP token count does not match SPECULATIVE_TOKENS=$speculative_tokens"
+    fi
+  fi
+  if [[ "$profile_name" == nomtp-* && "$speculative_method" != none ]]; then
+    profile_error "$rel" "nomtp filename requires SPECULATIVE_METHOD=none"
+  fi
+  if [[ "$profile_name" == dflash* && "$speculative_method" != dflash ]]; then
+    profile_error "$rel" "dflash filename requires SPECULATIVE_METHOD=dflash"
+  fi
+  if [[ "$profile_name" =~ ^dspark([1-9][0-9]*)- ]]; then
+    if [[ "$speculative_method" != dspark || "$speculative_tokens" != "${BASH_REMATCH[1]}" ]]; then
+      profile_error "$rel" "DSpark filename must match SPECULATIVE_METHOD and SPECULATIVE_TOKENS"
+    fi
+  fi
+  if [[ "$profile_name" =~ -([1-9][0-9]*)x[0-9]+[kK]- ]]; then
+    expected_seqs=${BASH_REMATCH[1]}
+    [[ "$expected_seqs" == "$(read_profile_value "$file" MAX_NUM_SEQS)" ]] || \
+      profile_error "$rel" "filename concurrency does not match MAX_NUM_SEQS"
+  fi
+  if [[ "$profile_name" =~ -[1-9][0-9]*x([1-9][0-9]*)[kK]- ]]; then
+    actual_context=$(read_profile_value "$file" MAX_MODEL_LEN)
+    # Context labels are decimal thousands; uppercase K is canonical.
+    expected_context=$((10#${BASH_REMATCH[1]}))
+    actual_context_k=$((actual_context / 1000))
+    context_ok=$(( actual_context_k == expected_context ))
+    (( context_ok )) || \
+      profile_error "$rel" "filename context does not match MAX_MODEL_LEN"
+  fi
+  case "$profile_name" in
+    *fp16kv-*) [[ "$kv" == float16 ]] || profile_error "$rel" "fp16kv filename requires KV_CACHE_DTYPE=float16" ;;
+    *fp8kv-*) [[ "$kv" == fp8 ]] || profile_error "$rel" "fp8kv filename requires KV_CACHE_DTYPE=fp8" ;;
+    *tq4nc-*) [[ "$kv" == turboquant_4bit_nc ]] || profile_error "$rel" "tq4nc filename requires KV_CACHE_DTYPE=turboquant_4bit_nc" ;;
+    *tqk8v4-*) [[ "$kv" == turboquant_k8v4 ]] || profile_error "$rel" "tqk8v4 filename requires KV_CACHE_DTYPE=turboquant_k8v4" ;;
+  esac
+  case "$profile_name" in
+    *text-only.env) [[ "$message_type" == text-only ]] || profile_error "$rel" "text-only filename requires MESSAGE_TYPE=text-only" ;;
+    *text-image.env) [[ "$message_type" == text+image ]] || profile_error "$rel" "text-image filename requires MESSAGE_TYPE=text+image" ;;
+  esac
+  case "$speculative_method" in
+    none)
+      [[ "$speculative_tokens" == 0 ]] || \
+        profile_error "$rel" "SPECULATIVE_METHOD=none requires SPECULATIVE_TOKENS=0"
+      ;;
+    mtp|dflash|dspark)
+      [[ "$speculative_tokens" =~ ^[1-9][0-9]*$ ]] || \
+        profile_error "$rel" "$speculative_method requires positive SPECULATIVE_TOKENS"
+      if [[ "$speculative_method" == dspark && "$(read_profile_value "$file" MODEL_FAMILY)" != inkling2 ]]; then
+        profile_error "$rel" "SPECULATIVE_METHOD=dspark requires MODEL_FAMILY=inkling2"
+      fi
+      ;;
+    *)
+      profile_error "$rel" "SPECULATIVE_METHOD must be none, mtp, dflash, or dspark"
+      ;;
+  esac
+
+  yarn=$(read_profile_value "$file" ENABLE_YARN)
+  if [[ -n "$yarn" && "$yarn" != 0 && "$yarn" != 1 ]]; then
+    profile_error "$rel" "ENABLE_YARN must be 0 or 1 when present"
+  fi
+  case "${rel##*/}" in
+    yarn-*)
+      [[ "$yarn" == 1 ]] || profile_error "$rel" "YaRN profile filename requires ENABLE_YARN=1"
+      ;;
+    *)
+      [[ -z "$yarn" || "$yarn" == 0 ]] || profile_error "$rel" "ENABLE_YARN=1 requires a yarn-* filename"
+      ;;
+  esac
+done < <(find "$PROFILE_DIR" -type f -name '*.env' -print0 | sort -z)
+
+if [[ "$PROFILE_DIR" == "$ROOT/profiles" ]]; then
+  mapfile -t actual_profiles < <(find "$PROFILE_DIR" -type f -name '*.env' ! -path "$PROFILE_DIR/local/*" -printf '%P\n' | sort)
+  if (( ${#actual_profiles[@]} != ${#expected_profiles[@]} )); then
+    profile_error "<profile-matrix>" "expected exactly ${#expected_profiles[@]} official profiles, found ${#actual_profiles[@]}"
+  else
+    for index in "${!expected_profiles[@]}"; do
+      if [[ "${actual_profiles[$index]}" != "${expected_profiles[$index]}" ]]; then
+        profile_error "<profile-matrix>" "unexpected official profile at index $index: ${actual_profiles[$index]}"
+      fi
+    done
+  fi
+fi
+
+if ((errors > 0)); then
+  echo "profile_validation_failed total=$total errors=$errors" >&2
+  exit 1
+fi
+
+echo "profile_validation_ok total=$total"

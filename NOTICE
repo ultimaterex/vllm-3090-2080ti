@@ -1,0 +1,3 @@
+vllm-3090-2080ti
+Based on vLLM-2080Ti-Definitive by github.com/weicj (Apache-2.0), which builds on vLLM (Apache-2.0).
+Third-party license texts are in licenses/ and docker/sm75/flashqla-LICENSE.
