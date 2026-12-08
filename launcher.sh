@@ -181,7 +181,7 @@ validate_configured_kv_concurrency() {
   local max_model_len=${MAX_MODEL_LEN:-0}
   local total required
 
-  if [[ ! "$max_num_seqs" =~ ^[1-9][0-9]*$ ]] || (( max_num_seqs <= 1 )); then
+  if [[ "${SKIP_KV_CONCURRENCY_CHECK:-0}" == 1 ]] || [[ ! "$max_num_seqs" =~ ^[1-9][0-9]*$ ]] || (( max_num_seqs <= 1 )); then
     return 0
   fi
   if [[ ! "$max_model_len" =~ ^[1-9][0-9]*$ ]]; then
