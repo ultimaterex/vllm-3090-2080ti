@@ -71,8 +71,16 @@ PP2 12/28 + MTP n=3, uncensored variant of the same checkpoint, 262K context:
 | **+ int8 lm_head, shared expert, MTP fc** | **279** | **268** | **230** | **170** | **248** | **242** | 1.0553 / 1.3377 / 7.2176 |
 | + same layers in int4 instead | 274 | 259 | 216 | 169 | 229 | 237 | 1.0548 / 1.3678 / 7.3995 |
 
-Prefill is unchanged (~5.9K tok/s at 48K). The MTP attention layers stay BF16: the fused QSA qkv+indexer loader
-cannot mix quantized and BF16 shards. Not yet measured in TP2 mode (it loads and runs there).
+TP2 + DFlash2 K=7, 1M context (`launch-tp2.sh`), same prompts:
+
+| | JSON | Tool call | Code | Prose | Math | Decode after 48K prompt |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| W4A16 as published | 215 | 193 | 181 | 113 | 184 | 96 |
+| **+ int8 lm_head, shared expert, MTP fc** | **240** | **214** | **203** | **121** | **207** | **104** |
+
+The TP2 gain is smaller (+7-12%) because TP already splits `lm_head` across both cards.
+Prefill is unchanged in both modes. The MTP attention layers stay BF16: the fused QSA qkv+indexer loader
+cannot mix quantized and BF16 shards.
 
 ```bash
 python tools/quantize_dense_int8.py /models/Qwen4-35B-A3B-W4A16-AutoRound /models/Qwen4-35B-A3B-W4A16-AutoRound-int8dense
