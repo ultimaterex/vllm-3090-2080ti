@@ -7,3 +7,6 @@ RUN printf '\nimport os as _os\nif _os.environ.get("VLLM_SM75_SPOOF") == "1":\n 
 RUN sed -i 's/torch.cuda.get_device_capability() == (7, 5)/__import__("vllm.platforms", fromlist=["current_platform"]).current_platform.get_device_capability() == (7, 5)/' /usr/local/lib/python3.12/dist-packages/vllm/model_executor/models/dflash2_sm75.py
 # FlashInfer norm: 3090 would pick the CuTe DSL kernel (built for the spoofed sm_75 -> KeyError). Use the CUDA norm on all ranks.
 RUN sed -i 's/^    return not _cute_dsl_supports_arch(\*torch.cuda.get_device_capability(device))/    if __import__("os").environ.get("VLLM_SM75_SPOOF") == "1":\n        return True\n    return not _cute_dsl_supports_arch(*torch.cuda.get_device_capability(device))/' /usr/local/lib/python3.12/dist-packages/flashinfer/norm/__init__.py
+# Quantized lm_head support (int8 lm_head = ~20% faster decode, see README "Int8 lm_head + shared expert").
+COPY lmhead_quant_patch.py /tmp/lmhead_quant_patch.py
+RUN python3 /tmp/lmhead_quant_patch.py && rm /tmp/lmhead_quant_patch.py
